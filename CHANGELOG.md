@@ -12,6 +12,7 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Accessibility tree no longer goes stale after windows open or close.** OS accessibility events that arrived while the tree was being refreshed, or within 450 ms afterwards, were dropped, so `desktop://a11y` could keep serving a tree without a newly opened window until the next event or action. These events are now deferred to a follow-up refresh, with a growing delay when refreshes find nothing new.
 - **Accessibility reads no longer return an old tree indefinitely.** `desktop://a11y` and `desktop://scene` served the cached tree until an event or action marked it as changed. Changes that produce no such event, such as moving a window or an application updating its own text, stayed invisible, and clicks used the old positions. A cached tree older than one second is now read again.
 - **Failed input commands now fail the job.** When the input tool behind a click, key press, or typed text ended with an error, the job was still reported as completed. It now fails and includes the error message of the tool.
+- **Rejected input on Windows is reported instead of repeated.** When native input failed, the action was sent again through PowerShell, which could repeat a part that had already been sent and reported success even if Windows rejected it. The error is now returned. A hotkey also releases all of its keys when one release fails.
 
 ## [0.20.0] - 2026-12-22
 
