@@ -13,6 +13,7 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - **Accessibility reads no longer return an old tree indefinitely.** `desktop://a11y` and `desktop://scene` served the cached tree until an event or action marked it as changed. Changes that produce no such event, such as moving a window or an application updating its own text, stayed invisible, and clicks used the old positions. A cached tree older than one second is now read again.
 - **Failed input commands now fail the job.** When the input tool behind a click, key press, or typed text ended with an error, the job was still reported as completed. It now fails and includes the error message of the tool.
 - **Rejected input on Windows is reported instead of repeated.** When native input failed, the action was sent again through PowerShell, which could repeat a part that had already been sent and reported success even if Windows rejected it. The error is now returned. A hotkey also releases all of its keys when one release fails.
+- **Typing through the clipboard on Windows no longer pastes the previous clipboard content.** When another program kept the clipboard busy, `ui_type` in clipboard mode still pressed Ctrl+V, and Enter if requested, and reported success. It now checks that the clipboard holds the text before pasting and returns an error otherwise. The old content is also restored later, so that a slow program does not paste it.
 
 ## [0.20.0] - 2026-12-22
 
