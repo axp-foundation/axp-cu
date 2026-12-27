@@ -24,7 +24,7 @@ device_query = "4"
 enigo = "0.6"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 uiautomation = { version = "0.26", features = ["event"] }
-xcap = "0.8"
+xcap = "0.11"
 
 
 [lints]

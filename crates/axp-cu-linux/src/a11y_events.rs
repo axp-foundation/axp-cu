@@ -51,8 +51,8 @@ mod linux_events {
 
     use axp_cu_core::{A11yEvent, A11yEventKind, A11yEventSubscription, CuError, CuResult};
     use tokio::sync::{Notify, mpsc};
+    use zbus::OwnedVariant;
     use zbus::export::futures_core::Stream;
-    use zbus::zvariant::OwnedValue;
 
     use super::{ATSPI_EVENTS, classify_atspi_signal};
 
@@ -78,7 +78,13 @@ mod linux_events {
 
     fn extract_detail(msg: &zbus::Message) -> Option<String> {
         msg.body()
-            .deserialize::<(String, i32, i32, OwnedValue, HashMap<String, OwnedValue>)>()
+            .deserialize::<(
+                String,
+                i32,
+                i32,
+                OwnedVariant,
+                HashMap<String, OwnedVariant>,
+            )>()
             .ok()
             .map(|(detail, _, _, _, _)| detail)
             .filter(|s| !s.is_empty())
@@ -105,8 +111,8 @@ mod linux_events {
             let rule = zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
                 .interface(iface)
-                .map_err(|e| format!("MatchRule interface({iface}) failed: {e}"))?
-                .build();
+                .build()
+                .map_err(|e| format!("MatchRule interface({iface}) failed: {e}"))?;
             dbus.add_match_rule(rule)
                 .await
                 .map_err(|e| format!("add_match_rule({iface}) failed: {e}"))?;
