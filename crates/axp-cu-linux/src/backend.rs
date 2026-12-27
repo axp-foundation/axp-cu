@@ -1307,7 +1307,7 @@ impl InputInjector for LinuxBackend {
                 paste_res
             };
             if let Some(prev_bytes) = prev {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(axp_cu_core::CLIPBOARD_RESTORE_DELAY).await;
                 let _ = set_clipboard(session, &prev_bytes).await;
             }
             final_res
@@ -1543,17 +1543,16 @@ impl InputInjector for LinuxBackend {
             };
             let mut first_err: Option<CuError> = None;
             for button in buttons {
-                if let Err(err) = self.mouse_up_current_inner(button).await
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
+                if let Err(err) = self.mouse_up_current_inner(button).await {
+                    // Still held, so the next call tries again.
+                    self.record_button_down(button);
+                    first_err.get_or_insert(err);
                 }
             }
             for key in keys.into_iter().rev() {
-                if let Err(err) = self.key_up_inner(&key).await
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
+                if let Err(err) = self.key_up_inner(&key).await {
+                    self.record_key_down(&key);
+                    first_err.get_or_insert(err);
                 }
             }
             if let Some(err) = first_err {

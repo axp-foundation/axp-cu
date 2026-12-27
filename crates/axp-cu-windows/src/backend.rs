@@ -896,17 +896,16 @@ impl InputInjector for WindowsBackend {
             };
             let mut first_err: Option<CuError> = None;
             for button in buttons {
-                if let Err(err) = self.mouse_up_current_inner(button).await
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
+                if let Err(err) = self.mouse_up_current_inner(button).await {
+                    // Still held, so the next call tries again.
+                    self.record_button_down(button);
+                    first_err.get_or_insert(err);
                 }
             }
             for key in keys.into_iter().rev() {
-                if let Err(err) = self.key_up_inner(&key).await
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
+                if let Err(err) = self.key_up_inner(&key).await {
+                    self.record_key_down(&key);
+                    first_err.get_or_insert(err);
                 }
             }
             if let Some(err) = first_err {

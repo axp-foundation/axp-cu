@@ -647,13 +647,12 @@ pub async fn execute_input_commands(
         }
 
         if !output.status.success() {
-            let returncode = output.status.code().unwrap_or(-1);
-            return Ok(ExecResult {
-                status: "error".to_string(),
-                output: combined_out,
-                error: combined_err,
-                returncode,
-            });
+            // An error, so that no caller goes on with the next step or records the input as done.
+            return Err(CuError::Backend(format!(
+                "{tool} failed (exit code {}): {}",
+                output.status.code().unwrap_or(-1),
+                combined_err.trim()
+            )));
         }
     }
 
