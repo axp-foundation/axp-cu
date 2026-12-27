@@ -335,6 +335,16 @@ impl BrowserPlugin {
         let result = session
             .call("Page.navigate", json!({ "url": nav_url.as_str() }), rem)
             .await?;
+        // Chrome reports a failed load inside a normal result. `ERR_ABORTED` is not a failure:
+        // Chrome also uses it when the address starts a download.
+        if let Some(error) = result.get("errorText").and_then(Value::as_str)
+            && !error.is_empty()
+            && error != "net::ERR_ABORTED"
+        {
+            return Err(CuError::Backend(format!(
+                "navigation to {nav_url} failed: {error}"
+            )));
+        }
 
         Ok(json!({
             "target_id": resolved_id,
@@ -978,6 +988,16 @@ mod tests {
                             | "DOM.enable"
                             | "Input.dispatchMouseEvent"
                             | "Input.insertText" => json!({}),
+                            "Page.navigate"
+                                if params["url"]
+                                    .as_str()
+                                    .is_some_and(|url| url.contains("no-such-host")) =>
+                            {
+                                json!({
+                                    "frameId": "FRAME-1",
+                                    "errorText": "net::ERR_NAME_NOT_RESOLVED"
+                                })
+                            }
                             "Page.navigate" => json!({ "frameId": "FRAME-1" }),
                             "Page.captureScreenshot" => json!({ "data": "iVBORw0KGgo=" }),
                             "Accessibility.getFullAXTree" => json!({
@@ -1178,6 +1198,15 @@ mod tests {
             .await
             .expect("navigate");
         assert_eq!(nav["frame_id"], "FRAME-1");
+        let failed = plugin
+            .invoke(
+                "browser_navigate",
+                json!({ "cdp_url": cdp_url, "url": "https://no-such-host.example/" }),
+                &shell,
+            )
+            .await
+            .expect_err("a page that did not load is an error");
+        assert!(failed.to_string().contains("ERR_NAME_NOT_RESOLVED"));
 
         // 3. browser_dom_snapshot (with password redaction and bbox enrichment)
         let snap = plugin
