@@ -256,6 +256,23 @@ pub(crate) async fn host_guard_middleware(
     next.run(req).await
 }
 
+/// Requires a live session (`Authorization: Bearer <cap_token>` and `X-Axp-Session-Id`).
+///
+/// Guards the media routes of a server with a bootstrap token. They show the screen, and on
+/// such a server only a client with the token may open a session.
+pub(crate) async fn session_guard_middleware(
+    State(app_state): State<AppState>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let live = extract_bearer_and_session(req.headers())
+        .is_some_and(|(sid, token)| verify_session_live(&app_state, &sid, &token));
+    if !live {
+        return (StatusCode::UNAUTHORIZED, "a live session is required").into_response();
+    }
+    next.run(req).await
+}
+
 fn percent_decode_ascii_lower(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -978,6 +995,51 @@ mod tests {
 
         assert!(verify_session_live(&app_state, &sid.0, cap_tok.expose()));
         assert!(!verify_session_live(&app_state, &sid.0, "wrong-token"));
+
+        // The screen routes of a server with a token need the same live session.
+        let router = Router::new()
+            .route(
+                "/media/screen.jpg",
+                axum::routing::get(|| async { "screen" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                session_guard_middleware,
+            ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        for (headers, status) in [
+            (String::new(), "401"),
+            (
+                format!(
+                    "Authorization: Bearer wrong\r\nX-Axp-Session-Id: {}\r\n",
+                    sid.0
+                ),
+                "401",
+            ),
+            (
+                format!(
+                    "Authorization: Bearer {}\r\nX-Axp-Session-Id: {}\r\n",
+                    cap_tok.expose(),
+                    sid.0
+                ),
+                "200",
+            ),
+        ] {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let request = format!(
+                "GET /media/screen.jpg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.expect("send");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.expect("read");
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+        }
+        server.abort();
         assert_eq!(backend.release_calls.load(Ordering::SeqCst), 0);
     }
 
