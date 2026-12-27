@@ -15,41 +15,12 @@ pub async fn exec_shell(command: &str) -> CuResult<ExecResult> {
 
     #[cfg(target_os = "macos")]
     {
-        exec_shell_macos(command).await
+        axp_cu_core::run_shell(command, std::time::Duration::from_secs(30)).await
     }
     #[cfg(not(target_os = "macos"))]
     {
         Err(CuError::Backend("axp-cu-macos requires macOS".into()))
     }
-}
-
-#[cfg(target_os = "macos")]
-async fn exec_shell_macos(command: &str) -> CuResult<ExecResult> {
-    use std::time::Duration;
-    use tokio::process::Command;
-
-    let fut = Command::new("sh")
-        .args(["-c", command])
-        .kill_on_drop(true)
-        .output();
-
-    let output = tokio::time::timeout(Duration::from_secs(30), fut)
-        .await
-        .map_err(|_| CuError::Backend("shell command timed out after 30s".into()))?
-        .map_err(|e| CuError::Backend(format!("failed to execute sh: {e}")))?;
-
-    let returncode = output.status.code().unwrap_or(-1);
-    let status = if output.status.success() {
-        "ok"
-    } else {
-        "error"
-    };
-    Ok(ExecResult {
-        status: status.to_string(),
-        output: String::from_utf8_lossy(&output.stdout).into_owned(),
-        error: String::from_utf8_lossy(&output.stderr).into_owned(),
-        returncode,
-    })
 }
 
 #[cfg(test)]
