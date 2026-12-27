@@ -4,9 +4,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axp_cu_core::{
-    CoordSpace, CuError, CuResult, DEFAULT_LUMA_THRESHOLD, DirtyRect, DisplayGeometry,
-    FrameDeltaConfig, LumaGrid, PixelFormat, ScreenCapture, StaleMode, VisualDiff,
-    compute_frame_delta, convert_and_hash_rgb8, hash_frame,
+    CoordSpace, CuError, CuResult, DirtyRect, DisplayGeometry, FrameDeltaConfig, PixelFormat,
+    ScreenCapture, StaleMode, VisualDiff, compute_frame_delta, convert_and_hash_rgb8, hash_frame,
 };
 use axum::Json;
 use axum::Router;
@@ -31,6 +30,8 @@ const DEFAULT_STREAM_FPS: u8 = 10;
 const MAX_STREAM_FPS: u8 = 30;
 const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
 const MIN_HISTORY_FRAMES: usize = 2;
+/// A cached frame older than this is captured again.
+const MAX_FRAME_AGE: Duration = Duration::from_millis(500);
 const MAX_FRAME_META: usize = 64;
 const MAX_DOWNSCALED_HISTORY: usize = 8;
 const DOWNSCALED_MAX_WIDTH: u32 = 960;
@@ -98,8 +99,6 @@ pub struct CachedFrame {
     pub height: u32,
     /// Packed `Rgb8` pixel buffer.
     pub rgb: Arc<Vec<u8>>,
-    /// Downsampled `256x160` luma grid for fast change detection.
-    pub luma: Arc<LumaGrid>,
     /// Optional logical display geometry associated with this capture.
     pub display: Option<DisplayGeometry>,
     /// Monotonic capture timestamp.
@@ -136,23 +135,27 @@ pub struct DownscaledFrame {
 struct CacheState {
     next_seq: u64,
     captured_gen: u64,
+    /// When the newest frame was last seen on the screen, also when a capture found no change.
+    checked_at: Option<Instant>,
     history: VecDeque<CachedFrame>,
     history_bytes: usize,
     frame_meta: VecDeque<FrameMeta>,
     downscaled_history: VecDeque<DownscaledFrame>,
 }
 
-enum RawRefreshOutcome {
-    Unchanged(CachedFrame),
-    Changed {
-        width: u32,
-        height: u32,
-        rgb: Vec<u8>,
-        hash: u64,
-        luma: LumaGrid,
-        display: Option<DisplayGeometry>,
-        downscaled: (u32, u32, Vec<u8>),
-    },
+impl CacheState {
+    /// The newest frame, when it was captured for `target_gen` and is not too old.
+    ///
+    /// The screen also changes without an action of ours, for example when a page finishes
+    /// loading, so the generation alone does not tell whether a frame is current.
+    fn fresh(&self, target_gen: u64) -> Option<&CachedFrame> {
+        let recent = self
+            .checked_at
+            .is_some_and(|at| at.elapsed() < MAX_FRAME_AGE);
+        (self.captured_gen >= target_gen && recent)
+            .then(|| self.history.back())
+            .flatten()
+    }
 }
 
 type EncodedJpegEntry = ((u64, u8, u32), bytes::Bytes);
@@ -204,6 +207,7 @@ impl<B> MediaCache<B> {
             state: RwLock::new(CacheState {
                 next_seq: 1,
                 captured_gen: 0,
+                checked_at: None,
                 history: VecDeque::with_capacity(MIN_HISTORY_FRAMES),
                 history_bytes: 0,
                 frame_meta: VecDeque::with_capacity(MAX_FRAME_META),
@@ -307,9 +311,7 @@ impl<B> MediaCache<B> {
 
     fn fresh_frame(&self, target_gen: u64) -> Option<CachedFrame> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        (state.captured_gen >= target_gen)
-            .then(|| state.history.back().cloned())
-            .flatten()
+        state.fresh(target_gen).cloned()
     }
 
     /// Looks up a previously captured frame by sequence number in bounded history.
@@ -335,9 +337,7 @@ impl<B> MediaCache<B> {
     pub fn latest_seq(&self) -> Option<u64> {
         let target_gen = self.invalidation_gen.load(Ordering::Acquire);
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        (state.captured_gen >= target_gen)
-            .then(|| state.history.back().map(|frame| frame.seq))
-            .flatten()
+        state.fresh(target_gen).map(|frame| frame.seq)
     }
 
     /// Returns `true` if the pixel region around logical `(x, y)` with radius `half_box`
@@ -767,93 +767,53 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
             return Ok(frame);
         }
 
-        let (width, height, rgb, hash, luma, display, downscaled) = if let Some(raw) =
+        let (width, height, rgb, hash, display, downscaled) = if let Some(raw) =
             self.backend.capture_raw().await?
         {
             self.supports_raw.store(true, Ordering::Relaxed);
-            let prev = {
-                let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-                state.history.back().cloned()
-            };
-
-            let outcome = tokio::task::spawn_blocking(move || -> CuResult<RawRefreshOutcome> {
-                let luma = LumaGrid::from_raw(&raw.bytes, raw.width, raw.height, raw.format)?;
-                if !force
-                    && let Some(prev) = prev.filter(|p| {
-                        p.width == raw.width
-                            && p.height == raw.height
-                            && p.display == raw.display
-                            && p.luma
-                                .diff_rect(&luma, DEFAULT_LUMA_THRESHOLD, raw.width, raw.height)
-                                .is_none()
-                    })
-                {
-                    return Ok(RawRefreshOutcome::Unchanged(prev));
-                }
-
+            tokio::task::spawn_blocking(move || -> CuResult<_> {
                 let (rgb, hash) = if raw.format == PixelFormat::Rgb8 {
                     let h = hash_frame(&raw.bytes);
                     (raw.bytes, h)
                 } else {
                     convert_and_hash_rgb8(&raw.bytes, raw.format)
                 };
+                let expected_len = u64::from(raw.width) * u64::from(raw.height) * 3;
+                if rgb.is_empty() || rgb.len() as u64 != expected_len {
+                    return Err(CuError::InvalidInput(format!(
+                        "a {}x{} frame has the wrong number of bytes",
+                        raw.width, raw.height
+                    )));
+                }
                 let downscaled =
                     downscale_rgb_nearest(&rgb, raw.width, raw.height, DOWNSCALED_MAX_WIDTH);
-                Ok(RawRefreshOutcome::Changed {
-                    width: raw.width,
-                    height: raw.height,
-                    rgb,
-                    hash,
-                    luma,
-                    display: raw.display,
-                    downscaled,
-                })
+                Ok((raw.width, raw.height, rgb, hash, raw.display, downscaled))
             })
             .await
-            .map_err(|err| {
-                CuError::Backend(format!("raw frame processing task failed: {err}"))
-            })??;
-
-            match outcome {
-                RawRefreshOutcome::Unchanged(prev) => {
-                    let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                    state.captured_gen = state.captured_gen.max(capture_gen);
-                    return Ok(prev);
-                }
-                RawRefreshOutcome::Changed {
-                    width,
-                    height,
-                    rgb,
-                    hash,
-                    luma,
-                    display,
-                    downscaled,
-                } => (width, height, rgb, hash, luma, display, downscaled),
-            }
+            .map_err(|err| CuError::Backend(format!("raw frame processing task failed: {err}")))??
         } else {
             self.supports_raw.store(false, Ordering::Relaxed);
             let shot = self.backend.capture_screen().await?;
 
             let decoded = tokio::task::spawn_blocking(move || {
                 let (width, height, rgb) = decode_png_to_rgb(&shot.bytes)?;
-                let luma = LumaGrid::from_raw(&rgb, width, height, PixelFormat::Rgb8)
-                    .map_err(|e| format!("luma grid failed: {e}"))?;
                 let hash = hash_frame(&rgb);
                 let downscaled = downscale_rgb_nearest(&rgb, width, height, DOWNSCALED_MAX_WIDTH);
-                Ok::<_, String>((width, height, rgb, hash, luma, downscaled))
+                Ok::<_, String>((width, height, rgb, hash, downscaled))
             })
             .await
             .map_err(|err| CuError::Backend(format!("PNG decode task failed: {err}")))?;
 
-            let (width, height, rgb, hash, luma, downscaled) = decoded.map_err(CuError::Backend)?;
+            let (width, height, rgb, hash, downscaled) = decoded.map_err(CuError::Backend)?;
             let display = Some(DisplayGeometry::from_dimensions(width, height));
-            (width, height, rgb, hash, luma, display, downscaled)
+            (width, height, rgb, hash, display, downscaled)
         };
 
         let captured_at = Instant::now();
         let timestamp_ms = now_timestamp_ms();
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.captured_gen = state.captured_gen.max(capture_gen);
+        state.checked_at = Some(captured_at);
         if let Some(prev) = state.history.back().filter(|p| {
             p.hash == hash
                 && p.width == width
@@ -873,7 +833,6 @@ impl<B: ScreenCapture + Send + Sync + 'static> MediaCache<B> {
             width,
             height,
             rgb: Arc::new(rgb),
-            luma: Arc::new(luma),
             display,
             captured_at,
             timestamp_ms,
@@ -1822,9 +1781,9 @@ mod tests {
 
     use super::{
         CoordSpace, CropQuery, DeltaQuery, DeltaResponse, DisplayGeometry, HistoryQuery,
-        HistoryResponse, MediaCache, ScreenCapture, ScreenQuery, StaleMode, crop_handler,
-        delta_handler, encode_jpeg_resized, history_handler, if_none_match_matches, media_router,
-        media_router_with_allowed_origins, screen_jpg_handler,
+        HistoryResponse, MAX_FRAME_AGE, MediaCache, ScreenCapture, ScreenQuery, StaleMode,
+        crop_handler, delta_handler, encode_jpeg_resized, history_handler, if_none_match_matches,
+        media_router, media_router_with_allowed_origins, screen_jpg_handler,
     };
 
     struct MockScreen {
@@ -2307,7 +2266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_raw_fast_rejects_and_attaches_display_headers() {
+    async fn capture_raw_keeps_seq_when_unchanged_and_attaches_display_headers() {
         let display = axp_cu_core::DisplayGeometry {
             origin_x: 0,
             origin_y: 0,
@@ -2328,9 +2287,7 @@ mod tests {
         assert_eq!(backend.raw_captures.load(Ordering::SeqCst), 1);
         assert_eq!(backend.png_captures.load(Ordering::SeqCst), 0);
 
-        // Sub-threshold luma change (40 -> 42) must fast-reject on normal refresh and keep seq stable.
-        *backend.frame.lock().expect("lock") =
-            make_raw_bgra(128, 80, [42, 42, 42, 255], Some(display));
+        // A second capture of the same screen keeps the seq stable.
         cache.invalidation_gen.fetch_add(1, Ordering::AcqRel);
         let f2 = cache.get_or_refresh().await.expect("second raw capture");
         assert_eq!(f2.seq, 1);
@@ -2512,7 +2469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_force_detects_single_pixel_change_below_luma_threshold() {
+    async fn refresh_force_detects_a_faint_single_pixel_change() {
         let backend = Arc::new(RawMockScreen {
             frame: Mutex::new(make_raw_bgra(64, 64, [40, 40, 40, 255], None)),
             raw_captures: AtomicUsize::new(0),
@@ -2523,7 +2480,7 @@ mod tests {
         let f1 = cache.get_or_refresh().await.expect("frame 1");
         assert_eq!(f1.seq, 1);
 
-        // Mutate a single pixel by 1 unit (below luma fast-reject threshold).
+        // Mutate a single pixel by 1 unit.
         let mut raw2 = make_raw_bgra(64, 64, [40, 40, 40, 255], None);
         let idx = (10 * 64 + 10) * 4;
         raw2.bytes[idx + 2] = 41;
@@ -2531,6 +2488,38 @@ mod tests {
 
         let f2 = cache.refresh_force().await.expect("forced refresh");
         assert_eq!(f2.seq, 2);
+    }
+
+    #[tokio::test]
+    async fn a_small_change_after_an_action_gets_a_new_frame() {
+        let backend = Arc::new(RawMockScreen {
+            frame: Mutex::new(make_raw_bgra(1920, 1080, [40, 40, 40, 255], None)),
+            raw_captures: AtomicUsize::new(0),
+            png_captures: AtomicUsize::new(0),
+        });
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        assert_eq!(cache.get_or_refresh().await.expect("frame 1").seq, 1);
+
+        // One pixel that the coarse brightness grid does not sample.
+        let mut changed = make_raw_bgra(1920, 1080, [40, 40, 40, 255], None);
+        let idx = (501 * 1920 + 501) * 4;
+        changed.bytes[idx..idx + 3].copy_from_slice(&[255, 255, 255]);
+        *backend.frame.lock().expect("lock") = changed;
+        cache.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+
+        assert_eq!(cache.get_or_refresh().await.expect("frame 2").seq, 2);
+    }
+
+    #[tokio::test]
+    async fn an_old_frame_is_captured_again_without_an_action() {
+        let backend = Arc::new(MockScreen::new(make_png(64, 64, [10, 20, 30], None)));
+        let cache = Arc::new(MediaCache::new(Arc::clone(&backend)));
+        assert_eq!(cache.get_or_refresh().await.expect("frame 1").seq, 1);
+
+        backend.set_png(make_png(64, 64, [200, 20, 30], None));
+        tokio::time::sleep(MAX_FRAME_AGE).await;
+        assert_eq!(cache.latest_seq(), None);
+        assert_eq!(cache.get_or_refresh().await.expect("frame 2").seq, 2);
     }
 
     #[tokio::test]
