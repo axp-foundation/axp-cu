@@ -142,7 +142,7 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 
 ## Core capabilities (23)
 
-`coord_space` supports `"physical"`, `"logical"`, `"image"`, and `"window_norm"` (normalized `[0.0, 1.0]` coordinates relative to the active window). Visual-verification actions also support `diff_crop: true` to return a JPEG crop of the changed region.
+`coord_space` supports `"physical"`, `"logical"`, `"image"`, and `"window_norm"` (normalized `[0, 1000]` coordinates relative to the active window, so `500, 500` is its center). Visual-verification actions also support `diff_crop: true` to return a JPEG crop of the changed region.
 
 | Capability | Arguments | Purpose |
 | :--- | :--- | :--- |
@@ -199,6 +199,8 @@ Native `axp.channel` 0.1 WebSocket endpoint using `axp_proto`'s RFC 0003 binary 
 - **Upstream binary payloads**: JSON matching `{"type":"subscribe","frames":true,"a11y":true,"quality":75,"codec":"jpeg"}` (or `"h264"`) or `{"type":"call","id":"1","capability":"ui_click","args":{"x":120,"y":240}}`; results return on `0x05`. On disconnect, held inputs are released via `release_all_inputs()`.
 
 ## Binary media plane
+
+When the server has a bootstrap token, every `/media/*` request needs a live session: send `Authorization: Bearer <CAP_TOKEN>` and `X-Axp-Session-Id: <SESSION_ID>`, as for `/ws/session`. Without a bootstrap token the server listens on loopback only and these routes are open to local programs.
 
 | Endpoint | Query parameters | Purpose |
 | :--- | :--- | :--- |

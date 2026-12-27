@@ -467,16 +467,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend: Arc::clone(&backend),
     };
     let allowed_hosts = Arc::new(app_state.policy.allowed_hosts.clone());
-    let custom_routes = media::media_router_with_allowed_origins(
+    let mut media_routes = media::media_router_with_allowed_origins(
         Arc::clone(&media_cache),
         Arc::new(app_state.policy.channel_allowed_origins.clone()),
-    )
-    .merge(ws::ws_router(ws_state))
-    .merge(channel::channel_router(channel_state))
-    .layer(axum::middleware::from_fn_with_state(
-        allowed_hosts,
-        ws::host_guard_middleware,
-    ));
+    );
+    if bootstrap_token.is_some() {
+        media_routes = media_routes.layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            ws::session_guard_middleware,
+        ));
+    }
+    let custom_routes = media_routes
+        .merge(ws::ws_router(ws_state))
+        .merge(channel::channel_router(channel_state))
+        .layer(axum::middleware::from_fn_with_state(
+            allowed_hosts,
+            ws::host_guard_middleware,
+        ));
     let router = axp_transport::build_router(app_state.clone()).merge(custom_routes);
 
     use axum::serve::ListenerExt as _;
