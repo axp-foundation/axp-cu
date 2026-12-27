@@ -27,6 +27,8 @@ pub mod media_encode;
 pub mod permissions;
 pub mod plugin;
 pub mod settle;
+#[cfg(unix)]
+pub mod shell;
 pub mod stream;
 pub mod takeover;
 pub mod traits;
@@ -64,6 +66,8 @@ pub use media_encode::{
 pub use permissions::{PermissionCheck, PermissionReport, PermissionState};
 pub use plugin::{CuPlugin, PluginCapabilitySpec, PluginMetadata, PluginRegistry};
 pub use settle::{SettleOptions, SettleOutcome, wait_for_frame_settle};
+#[cfg(unix)]
+pub use shell::run_shell;
 pub use stream::{ScreenStream, ScreenStreamConfig, StreamFrame};
 pub use takeover::{
     PhysicalInputEvent, PhysicalInputSubscription, TakeoverConfig, TakeoverEvent, TakeoverReason,
@@ -82,3 +86,8 @@ pub use verify::{
     PostActionCheck, PreActionSnapshot, ProbeTarget, VerifyOutcome, capture_pre_action,
     verify_post_action,
 };
+
+/// How long a paste keeps the new clipboard content before the old content returns.
+///
+/// A program that is busy for a moment would otherwise paste the old content.
+pub const CLIPBOARD_RESTORE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);

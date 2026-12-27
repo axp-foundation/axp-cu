@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use axp_cu_core::{CuError, CuResult, ExecResult};
-use tokio::process::Command;
 
 /// Default timeout for local shell command execution.
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -19,41 +18,21 @@ pub async fn exec_local_shell(command: &str) -> CuResult<ExecResult> {
         ));
     }
 
-    let fut = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .kill_on_drop(true)
-        .output();
-
-    let output = tokio::time::timeout(SHELL_TIMEOUT, fut)
-        .await
-        .map_err(|_| {
-            CuError::Backend(format!(
-                "shell command timed out after {}s",
-                SHELL_TIMEOUT.as_secs()
-            ))
-        })?
-        .map_err(|e| CuError::Backend(format!("failed to execute shell command: {e}")))?;
-
-    let returncode = output.status.code().unwrap_or(-1);
-    let status = if output.status.success() {
-        "ok".to_string()
-    } else {
-        "error".to_string()
-    };
-
-    Ok(ExecResult {
-        status,
-        output: String::from_utf8_lossy(&output.stdout).into_owned(),
-        error: String::from_utf8_lossy(&output.stderr).into_owned(),
-        returncode,
-    })
+    #[cfg(unix)]
+    {
+        axp_cu_core::run_shell(command, SHELL_TIMEOUT).await
+    }
+    #[cfg(not(unix))]
+    {
+        Err(CuError::Backend("axp-cu-linux requires Linux".into()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn executes_local_shell_command() {
         let res = exec_local_shell("echo axp-linux-ok").await.unwrap();
