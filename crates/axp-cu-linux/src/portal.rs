@@ -264,7 +264,7 @@ mod linux_portal {
             rd.select_devices(
                 &session,
                 SelectDevicesOptions::default()
-                    .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+                    .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
                     .set_persist_mode(PersistMode::Application),
             )
             .await
@@ -273,8 +273,8 @@ mod linux_portal {
             sc.select_sources(
                 &session,
                 SelectSourcesOptions::default()
-                    .set_cursor_mode(CursorMode::Hidden)
-                    .set_sources(ashpd::enumflags2::BitFlags::from(SourceType::Monitor))
+                    .set_cursor_mode(CursorMode::HIDDEN)
+                    .set_sources(SourceType::MONITOR)
                     .set_multiple(false)
                     .set_persist_mode(PersistMode::Application),
             )

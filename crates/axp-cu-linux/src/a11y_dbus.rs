@@ -390,7 +390,8 @@ mod linux_dbus {
     use axp_cu_core::{A11ySnapshot, CuError, CuResult};
     use zbus::Connection;
     use zbus::connection::Builder;
-    use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type};
+    use zbus::zvariant::{DynamicType, Type};
+    use zbus::{OwnedObjectPath, OwnedVariant};
 
     use super::{
         ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH, DBUS_CALL_TIMEOUT, DBUS_TOTAL_TIMEOUT,
@@ -468,9 +469,7 @@ mod linux_dbus {
             })?
         };
 
-        let builder = Builder::address(addr.as_str())
-            .map_err(|e| CuError::Backend(format!("invalid AT-SPI D-Bus address: {e}")))?
-            .method_timeout(DBUS_CALL_TIMEOUT);
+        let builder = Builder::address(addr.as_str()).method_timeout(DBUS_CALL_TIMEOUT);
 
         tokio::time::timeout_at(deadline, builder.build())
             .await
@@ -529,7 +528,7 @@ mod linux_dbus {
         prop: &str,
         deadline: tokio::time::Instant,
     ) -> String {
-        let Some(val) = dbus_call::<_, OwnedValue>(
+        let Some(val) = dbus_call::<_, OwnedVariant>(
             conn,
             dest,
             path,
@@ -551,7 +550,7 @@ mod linux_dbus {
         path: &str,
         deadline: tokio::time::Instant,
     ) -> String {
-        let Some(val) = dbus_call::<_, OwnedValue>(
+        let Some(val) = dbus_call::<_, OwnedVariant>(
             conn,
             dest,
             path,
@@ -575,9 +574,7 @@ mod linux_dbus {
             .ok()
             .and_then(|s| sanitize_bus_address(&s))
         {
-            let builder = Builder::address(env_addr.as_str())
-                .map_err(|e| format!("invalid AT_SPI_BUS_ADDRESS: {e}"))?
-                .method_timeout(DBUS_CALL_TIMEOUT);
+            let builder = Builder::address(env_addr.as_str()).method_timeout(DBUS_CALL_TIMEOUT);
             let _conn = tokio::time::timeout_at(deadline, builder.build())
                 .await
                 .map_err(|_| "AT-SPI2 D-Bus connect timed out".to_string())?
@@ -610,9 +607,7 @@ mod linux_dbus {
 
             let addr = sanitize_bus_address(&raw_addr)
                 .ok_or_else(|| "org.a11y.Bus.GetAddress returned empty address".to_string())?;
-            let builder = Builder::address(addr.as_str())
-                .map_err(|e| format!("invalid AT-SPI D-Bus address: {e}"))?
-                .method_timeout(DBUS_CALL_TIMEOUT);
+            let builder = Builder::address(addr.as_str()).method_timeout(DBUS_CALL_TIMEOUT);
             let _conn = tokio::time::timeout_at(deadline, builder.build())
                 .await
                 .map_err(|_| "AT-SPI2 D-Bus connect timed out".to_string())?
