@@ -490,7 +490,16 @@ pub fn build_scroll_ps(x: i32, y: i32, clicks: i32) -> String {
 
 #[cfg(target_os = "windows")]
 async fn run_input_script(script: String) -> CuResult<ExecResult> {
-    crate::shell::run_powershell(&script, INPUT_TIMEOUT_SECS).await
+    let res = crate::shell::run_powershell(&script, INPUT_TIMEOUT_SECS).await?;
+    if res.returncode != 0 {
+        // An error, so that no caller goes on with the next step or records the input as done.
+        return Err(CuError::Backend(format!(
+            "the input script failed (exit code {}): {}",
+            res.returncode,
+            res.error.trim()
+        )));
+    }
+    Ok(res)
 }
 
 /// Executes a mouse click at `(x, y)` on Windows.
@@ -777,20 +786,12 @@ pub async fn type_text_clipboard(
     }
     #[cfg(target_os = "windows")]
     {
-        let res = run_input_script(build_clipboard_type_ps(
+        run_input_script(build_clipboard_type_ps(
             text,
             press_enter,
             restore_clipboard,
         ))
-        .await?;
-        if res.returncode != 0 {
-            return Err(CuError::Backend(format!(
-                "typing through the clipboard failed (rc={}): {}",
-                res.returncode,
-                res.error.trim()
-            )));
-        }
-        Ok(res)
+        .await
     }
     #[cfg(not(target_os = "windows"))]
     {
