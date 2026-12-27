@@ -6,14 +6,19 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Security
+- Viewing the screen over the network now requires signing in when the server is protected by a token.
+- Updated third-party libraries that had known security problems.
+
 ### Fixed
-- **Windows number boxes and fields such as "Shipping" show their value again.** The accessibility tree hides values of PIN fields, but matched the letters "pin" anywhere in the control type or label. Every `Spinner` control and labels such as "Shipping" or "Opinion" therefore appeared empty. "pin" now has to start or end a word ("PIN", "userpin", "PinCode"), and ordinary words such as "Shipping" and "Pinned" do not count. An edit field with "pin" elsewhere in its label is also hidden while it holds 4 to 8 digits. Password fields stay hidden.
-- **Accessibility events on Linux survive a slow or restarted accessibility service.** The event listener registered once, at server start, with 250 ms per call. If the service was busy or not running yet, or its bus connection closed later, the server received no accessibility events until it was restarted, so `desktop://a11y` could miss newly opened windows. The listener now keeps trying in the background and refreshes the tree after it connects.
-- **Accessibility tree no longer goes stale after windows open or close.** OS accessibility events that arrived while the tree was being refreshed, or within 450 ms afterwards, were dropped, so `desktop://a11y` could keep serving a tree without a newly opened window until the next event or action. These events are now deferred to a follow-up refresh, with a growing delay when refreshes find nothing new.
-- **Accessibility reads no longer return an old tree indefinitely.** `desktop://a11y` and `desktop://scene` served the cached tree until an event or action marked it as changed. Changes that produce no such event, such as moving a window or an application updating its own text, stayed invisible, and clicks used the old positions. A cached tree older than one second is now read again.
-- **Failed input commands now fail the job.** When the input tool behind a click, key press, or typed text ended with an error, the job was still reported as completed. It now fails and includes the error message of the tool.
-- **Rejected input on Windows is reported instead of repeated.** When native input failed, the action was sent again through PowerShell, which could repeat a part that had already been sent and reported success even if Windows rejected it. The error is now returned. A hotkey also releases all of its keys when one release fails.
-- **Typing through the clipboard on Windows no longer pastes the previous clipboard content.** When another program kept the clipboard busy, `ui_type` in clipboard mode still pressed Ctrl+V, and Enter if requested, and reported success. It now checks that the clipboard holds the text before pasting and returns an error otherwise. The old content is also restored later, so that a slow program does not paste it.
+- Screenshots now show what is on the screen at that moment, including small changes and pages that finish loading later.
+- The list of windows and controls stays up to date when windows open, move, close or change, also after the Linux accessibility service restarts.
+- Clicks, key presses and typing that fail are now reported as failed, and are no longer sent twice on Windows.
+- Keys and buttons that could not be released are released on the next try.
+- Pasting text no longer inserts the old clipboard content when a program is slow or the clipboard is busy.
+- Opening a web page that cannot be loaded is now reported as an error.
+- Commands that take too long are now stopped completely on Linux and macOS, and starting a program in the background no longer waits for it to end.
+- Number boxes and fields such as "Shipping" show their value again on Windows.
 
 ## [0.20.0] - 2026-12-22
 
