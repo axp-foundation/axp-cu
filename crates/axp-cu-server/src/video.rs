@@ -170,8 +170,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use axp_cu_core::{LumaGrid, PixelFormat};
-
     use super::*;
 
     fn synthetic_frame(seq: u64, width: u32, height: u32, r: u8, g: u8, b: u8) -> CachedFrame {
@@ -181,15 +179,12 @@ mod tests {
             rgb.push(g);
             rgb.push(b);
         }
-        let luma = LumaGrid::from_raw(&rgb, width, height, PixelFormat::Rgb8)
-            .expect("valid synthetic luma grid");
         CachedFrame {
             seq,
             hash: seq,
             width,
             height,
             rgb: Arc::new(rgb),
-            luma: Arc::new(luma),
             display: None,
             captured_at: Instant::now(),
             timestamp_ms: 0,
