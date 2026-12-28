@@ -31,7 +31,8 @@ use tokio::task::JoinSet;
 use crate::a11y_cache::A11yCache;
 use crate::media::MediaCache;
 use crate::ws::{
-    ClientMsg, VideoCodec, extract_bearer_and_session, validate_origin, verify_session_live,
+    ClientMsg, SCREEN_GRANT_REQUIRED, SessionWatch, VideoCodec, extract_bearer_and_session,
+    validate_origin, verify_session_live,
 };
 
 /// Maximum concurrent `/channel/desktop` WebSocket connections.
@@ -375,6 +376,10 @@ async fn handle_channel_session<B>(
 
     let mut close_reason = Some(ChannelCloseReason::SourceEnded);
 
+    let watch = SessionWatch::new(state.app_state.clone(), session_id.clone());
+    let session_ended = watch.ended();
+    tokio::pin!(session_ended);
+
     loop {
         if pending_media && sub_frames {
             let maybe_frame = media_rx.borrow().clone();
@@ -538,6 +543,11 @@ async fn handle_channel_session<B>(
         tokio::select! {
             biased;
 
+            () = &mut session_ended => {
+                close_reason = Some(ChannelCloseReason::SessionEnded);
+                break;
+            }
+
             Some(payload) = out_rx.recv() => {
                 let bounded = if BINARY_FRAME_HEADER_LEN + payload.len() <= CHANNEL_MAX_FRAME_BYTES {
                     payload
@@ -621,9 +631,20 @@ async fn handle_channel_session<B>(
                         };
 
                         match parsed {
-                            ClientMsg::Ping { .. } => {}
+                            ClientMsg::Ping { .. } => {
+                                // A ping is activity, so a client that only watches can stay.
+                                if !verify_session_live(&state.app_state, &session_id, &cap_token) {
+                                    close_reason = Some(ChannelCloseReason::SessionEnded);
+                                    break;
+                                }
+                            }
                             ClientMsg::Subscribe { frames, a11y, quality, codec, .. } => {
-                                sub_frames = frames;
+                                sub_frames = frames && watch.may_see_screen();
+                                if frames && !sub_frames {
+                                    let err = json!({ "type": "error", "error": SCREEN_GRANT_REQUIRED });
+                                    let _ = out_tx
+                                        .try_send(encode_call_result_frame(err.to_string().as_bytes()));
+                                }
                                 sub_a11y = a11y;
                                 frame_quality = quality.clamp(1, 100);
                                 video_codec = codec;

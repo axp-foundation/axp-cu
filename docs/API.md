@@ -170,6 +170,8 @@ curl -sS -X POST http://127.0.0.1:7878/ \
 | `resource_inspect_state` | `path` | Inspect file locks, open handles, and sync strategy |
 | `resource_coherent_exec` | `path?`, `command`, `reopen?`, `readiness_command?`, `verify_command?`, `verify_timeout_ms?`, `verify_poll_interval_ms?` | Close owning app (if `path` set), run command, reopen cleanly, and report 4-stage postcondition verification (`applied` → `persisted` → `effective` → `verified`) |
 
+**File access of plugins**: the `office` and `voice` tools open any path that the user of the server can open. Grant `tool:office_*` and `tool:voice_*` only to sessions that may do so. `voice_speak` and `voice_resample` replace an existing file only when it is a WAV file.
+
 ## WebSocket session (`GET /ws/session`)
 
 Multiplexed WebSocket endpoint for subscribing to live frames/a11y events and invoking capabilities on a single connection.
@@ -180,6 +182,8 @@ Multiplexed WebSocket endpoint for subscribing to live frames/a11y events and in
   - `{"type":"subscribe","frames":true,"a11y":true,"quality":75,"format":"lines"}`
   - `{"type":"call","id":"1","capability":"ui_click","args":{"x":120,"y":240}}`
   - `{"type":"ping"}`
+- **Session end**: The connection ends within about a second after the session is closed or expires. Receiving frames is no activity: a client that only watches sends `ping` before the idle timeout of its session.
+- **Frames**: Subscribing to `frames` needs `tool:screen_capture`, `tool:screen_observe` or `tool:screen_crop` in the session. The same applies to `/channel/desktop`.
 
 ## AXP binary channel (`GET /channel/desktop`)
 
@@ -200,7 +204,7 @@ Native `axp.channel` 0.1 WebSocket endpoint using `axp_proto`'s RFC 0003 binary 
 
 ## Binary media plane
 
-When the server has a bootstrap token, every `/media/*` request needs a live session: send `Authorization: Bearer <CAP_TOKEN>` and `X-Axp-Session-Id: <SESSION_ID>`, as for `/ws/session`. Without a bootstrap token the server listens on loopback only and these routes are open to local programs.
+When the server has a bootstrap token, every `/media/*` request needs a live session: send `Authorization: Bearer <CAP_TOKEN>` and `X-Axp-Session-Id: <SESSION_ID>`, as for `/ws/session`. The session needs `tool:screen_capture`, `tool:screen_observe` or `tool:screen_crop`, and `/media/stream` ends with the session. Without a bootstrap token the server listens on loopback only and these routes are open to local programs.
 
 | Endpoint | Query parameters | Purpose |
 | :--- | :--- | :--- |

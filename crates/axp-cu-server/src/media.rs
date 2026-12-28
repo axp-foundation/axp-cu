@@ -1357,9 +1357,24 @@ async fn delta_handler<B: ScreenCapture + Send + Sync + 'static>(
 
 const MAX_MEDIA_STREAM_INBOUND_BYTES: usize = 64 * 1024;
 
+/// Runs `stream` until it is done, or until the session that opened it has ended.
+async fn until_session_ends(
+    watch: Option<axum::Extension<crate::ws::SessionWatch>>,
+    stream: impl Future<Output = ()>,
+) {
+    match watch {
+        Some(axum::Extension(watch)) => tokio::select! {
+            () = watch.ended() => {}
+            () = stream => {}
+        },
+        None => stream.await,
+    }
+}
+
 async fn stream_handler<B: ScreenCapture + Send + Sync + 'static>(
     headers: HeaderMap,
     axum::Extension(allowed_origins): axum::Extension<Arc<Vec<String>>>,
+    watch: Option<axum::Extension<crate::ws::SessionWatch>>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
     State(cache): State<Arc<MediaCache<B>>>,
     Query(query): Query<StreamQuery>,
@@ -1397,11 +1412,15 @@ async fn stream_handler<B: ScreenCapture + Send + Sync + 'static>(
         .to_ascii_lowercase();
 
     match codec.as_str() {
-        "jpeg" => ws.on_upgrade(move |socket| handle_stream(socket, cache, q, max_w, fps, dedup)),
+        "jpeg" => ws.on_upgrade(move |socket| {
+            until_session_ends(watch, handle_stream(socket, cache, q, max_w, fps, dedup))
+        }),
         "h264" => {
             #[cfg(feature = "video-h264")]
             {
-                ws.on_upgrade(move |socket| handle_stream_h264(socket, cache, fps, dedup))
+                ws.on_upgrade(move |socket| {
+                    until_session_ends(watch, handle_stream_h264(socket, cache, fps, dedup))
+                })
             }
             #[cfg(not(feature = "video-h264"))]
             {
