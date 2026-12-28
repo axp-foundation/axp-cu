@@ -6,6 +6,11 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-28
+
+### Changed
+- Updated to AXP 1.0.0-beta.7.
+
 ### Security
 - Viewing the screen over the network now requires signing in when the server is protected by a token.
 - Live screen views now end when the session ends, and need permission to see the screen.
