@@ -286,7 +286,7 @@ def apply_rpr_style(rpr, font_color, font_name, font_size_pt, bold):
 
 shapes_updated = 0
 runs_updated = 0
-with zipfile.ZipFile(path, "r") as zin:
+with zipfile.ZipFile(original, "r") as zin:
     slide_map = dict(enumerate(slide_parts(zin), start=1))
     if not slide_map:
         sys.stderr.write("invalid pptx: no ppt/slides/slideN.xml entries\n")

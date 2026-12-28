@@ -272,7 +272,7 @@ def set_p_style(p_el, style_val):
     pstyle.set(f"{{{W_NS}}}val", style_val)
 
 replacements_made = 0
-with zipfile.ZipFile(path, "r") as zin:
+with zipfile.ZipFile(original, "r") as zin:
     if "word/document.xml" not in zin.namelist():
         fail("invalid docx: missing word/document.xml")
 
