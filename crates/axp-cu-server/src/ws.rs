@@ -1,6 +1,7 @@
 //! Hardened bidirectional WebSocket session data plane (`GET /ws/session`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axp_cu_core::{
     A11yReader, InputInjector, ScreenCapture, compute_a11y_delta, format_delta_lines,
@@ -259,18 +260,83 @@ pub(crate) async fn host_guard_middleware(
 /// Requires a live session (`Authorization: Bearer <cap_token>` and `X-Axp-Session-Id`).
 ///
 /// Guards the media routes of a server with a bootstrap token. They show the screen, and on
-/// such a server only a client with the token may open a session.
+/// such a server only a client with the token may open a session. The session also needs a
+/// capability that shows the screen.
 pub(crate) async fn session_guard_middleware(
     State(app_state): State<AppState>,
-    req: axum::http::Request<axum::body::Body>,
+    mut req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    let live = extract_bearer_and_session(req.headers())
-        .is_some_and(|(sid, token)| verify_session_live(&app_state, &sid, &token));
-    if !live {
+    let session = extract_bearer_and_session(req.headers())
+        .filter(|(sid, token)| verify_session_live(&app_state, sid, token));
+    let Some((session_id, _)) = session else {
         return (StatusCode::UNAUTHORIZED, "a live session is required").into_response();
+    };
+    let watch = SessionWatch::new(app_state, session_id);
+    if !watch.may_see_screen() {
+        return (StatusCode::FORBIDDEN, SCREEN_GRANT_REQUIRED).into_response();
     }
+    // A stream outlives this check, so it keeps watching the session.
+    req.extensions_mut().insert(watch);
     next.run(req).await
+}
+
+pub(crate) const SCREEN_GRANT_REQUIRED: &str = "the session needs one of the capabilities \
+    tool:screen_capture, tool:screen_observe or tool:screen_crop";
+/// How often a stream checks that its session is still open.
+pub(crate) const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Watches an authenticated session for as long as a stream runs.
+///
+/// Its checks are no activity: a stream does not keep an idle session alive.
+#[derive(Clone)]
+pub(crate) struct SessionWatch {
+    app_state: AppState,
+    session_id: SessionId,
+}
+
+impl SessionWatch {
+    pub(crate) fn new(app_state: AppState, session_id: String) -> Self {
+        Self {
+            app_state,
+            session_id: SessionId(session_id),
+        }
+    }
+
+    fn check(&self, f: impl FnOnce(&axp_core::Session) -> bool) -> bool {
+        self.app_state
+            .sessions
+            .get(&self.session_id)
+            .is_some_and(|session| {
+                let session = session.read().unwrap_or_else(|p| p.into_inner());
+                !session.is_closing() && !session.is_expired() && f(&session)
+            })
+    }
+
+    /// Whether the session is still open.
+    pub(crate) fn is_live(&self) -> bool {
+        self.check(|_| true)
+    }
+
+    /// Whether the session is open and may see the screen.
+    pub(crate) fn may_see_screen(&self) -> bool {
+        self.check(|session| {
+            ["screen_capture", "screen_observe", "screen_crop"]
+                .iter()
+                .any(|tool| {
+                    session
+                        .capabilities
+                        .permits(&axp_core::RuntimeCapability::Tool((*tool).to_string()))
+                })
+        })
+    }
+
+    /// Completes when the session has ended.
+    pub(crate) async fn ended(&self) {
+        while self.is_live() {
+            tokio::time::sleep(SESSION_CHECK_INTERVAL).await;
+        }
+    }
 }
 
 fn percent_decode_ascii_lower(raw: &str) -> String {
@@ -439,6 +505,11 @@ struct PongMsg {
     ts: Value,
 }
 
+fn session_ended_message() -> Message {
+    let msg = json!({ "type": "error", "error": "session expired or closed" });
+    Message::Text(msg.to_string().into())
+}
+
 async fn handle_ws_session<B>(
     mut socket: WebSocket,
     state: WsSessionState<B>,
@@ -462,9 +533,18 @@ async fn handle_ws_session<B>(
     let mut last_frame_seq: u64 = 0;
     let mut last_a11y_seq: u64 = 0;
 
+    let watch = SessionWatch::new(state.app_state.clone(), session_id.clone());
+    let session_ended = watch.ended();
+    tokio::pin!(session_ended);
+
     loop {
         tokio::select! {
             biased;
+
+            () = &mut session_ended => {
+                let _ = socket.send(session_ended_message()).await;
+                break;
+            }
 
             Some(msg) = out_rx.recv() => {
                 if socket.send(msg).await.is_err() {
@@ -579,6 +659,11 @@ async fn handle_ws_session<B>(
                         };
                         match parsed {
                             ClientMsg::Ping { ts } => {
+                                // A ping is activity, so a client that only watches can stay.
+                                if !verify_session_live(&state.app_state, &session_id, &cap_token) {
+                                    let _ = socket.send(session_ended_message()).await;
+                                    break;
+                                }
                                 let pong = PongMsg { kind: "pong", ts };
                                 if let Ok(s) = serde_json::to_string(&pong)
                                     && socket.send(Message::Text(s.into())).await.is_err()
@@ -587,7 +672,13 @@ async fn handle_ws_session<B>(
                                 }
                             }
                             ClientMsg::Subscribe { frames, a11y, quality, format, .. } => {
-                                sub_frames = frames;
+                                sub_frames = frames && watch.may_see_screen();
+                                if frames && !sub_frames {
+                                    let err = json!({ "type": "error", "error": SCREEN_GRANT_REQUIRED });
+                                    if socket.send(Message::Text(err.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 sub_a11y = a11y;
                                 frame_quality = quality.clamp(1, 100);
                                 a11y_format = format;
@@ -988,6 +1079,19 @@ mod tests {
                 sid.clone(),
                 None,
                 EnforcementTier::DevNone,
+                CapabilitySet::new(vec![axp_core::RuntimeCapability::Tool(
+                    "screen_crop".to_string(),
+                )]),
+                cap_tok.clone(),
+            )
+            .expect("open session");
+        let blind = SessionId("sess-2".to_string());
+        app_state
+            .sessions
+            .open(
+                blind.clone(),
+                None,
+                EnforcementTier::DevNone,
                 CapabilitySet::default(),
                 cap_tok.clone(),
             )
@@ -1026,6 +1130,14 @@ mod tests {
                 ),
                 "200",
             ),
+            (
+                format!(
+                    "Authorization: Bearer {}\r\nX-Axp-Session-Id: {}\r\n",
+                    cap_tok.expose(),
+                    blind.0
+                ),
+                "403",
+            ),
         ] {
             let mut stream = TcpStream::connect(addr).await.expect("connect");
             let request = format!(
@@ -1040,6 +1152,21 @@ mod tests {
             );
         }
         server.abort();
+
+        // A stream ends soon after its session, also when the client sends nothing.
+        let watch = SessionWatch::new(app_state.clone(), sid.0.clone());
+        assert!(watch.is_live());
+        let ended = tokio::spawn(async move { watch.ended().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ended.is_finished());
+        app_state
+            .sessions
+            .mark_closing(&sid)
+            .expect("close session");
+        tokio::time::timeout(SESSION_CHECK_INTERVAL * 5, ended)
+            .await
+            .expect("the watch ends with the session")
+            .expect("watch task");
         assert_eq!(backend.release_calls.load(Ordering::SeqCst), 0);
     }
 
