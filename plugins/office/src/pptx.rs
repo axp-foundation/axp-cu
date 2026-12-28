@@ -2,7 +2,7 @@ use axp_cu_core::{CuError, CuResult, ShellExecutor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::xlsx::run_python_json;
+use crate::xlsx::{edit_script, run_python_json, validate_text};
 
 const INSPECT_SLIDES_SCRIPT: &str = r#"
 import base64, json, os, re, subprocess, sys, zipfile
@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 
 P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 def extract_rpr_style(rpr):
     if rpr is None:
@@ -37,6 +38,23 @@ def extract_rpr_style(rpr):
     elif b in ("0", "false"):
         bold = False
     return font_color, font_name, font_size_pt, bold
+
+def slide_parts(zf):
+    # Slides in the order of the presentation. The numbers in the file names can differ.
+    names = set(zf.namelist())
+    main, rels = "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels"
+    if main in names and rels in names:
+        targets = {}
+        for rel in ET.fromstring(zf.read(rels)):
+            target = rel.get("Target") or ""
+            targets[rel.get("Id")] = target.lstrip("/") if target.startswith("/") else "ppt/" + target
+        ids = ET.fromstring(zf.read(main)).findall(f"{{{P_NS}}}sldIdLst/{{{P_NS}}}sldId")
+        parts = [targets.get(i.get(f"{{{R_NS}}}id")) for i in ids]
+        parts = [p for p in parts if p in names]
+        if parts:
+            return parts
+    found = [(int(m.group(1)), m.group(0)) for m in (re.fullmatch(r"ppt/slides/slide(\d+)\.xml", n) for n in names) if m]
+    return [name for _, name in sorted(found)]
 
 def extract_para(p_el, p_idx):
     parts = []
@@ -116,12 +134,7 @@ except OSError:
 libreoffice_open = lock_exists or (pg_rc == 0)
 
 with zipfile.ZipFile(path, "r") as zf:
-    slide_entries = []
-    for name in zf.namelist():
-        m = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name)
-        if m:
-            slide_entries.append((int(m.group(1)), name))
-    slide_entries.sort(key=lambda pair: pair[0])
+    slide_entries = list(enumerate(slide_parts(zf), start=1))
     if not slide_entries:
         sys.stderr.write("invalid pptx: no ppt/slides/slideN.xml entries\n")
         sys.exit(1)
@@ -173,13 +186,9 @@ print(json.dumps({
 "#;
 
 const EDIT_SLIDES_SCRIPT: &str = r##"
-import base64, copy, io, json, os, re, shutil, signal, subprocess, sys, tempfile, time, zipfile
-import xml.etree.ElementTree as ET
-
 P_NS = "http://schemas.openxmlformats.org/presentationml/2006/main"
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
 FILL_TAGS = {
     f"{{{A_NS}}}noFill",
@@ -199,24 +208,27 @@ AFTER_LATIN_TAGS = {
     f"{{{A_NS}}}extLst",
 }
 
-def register_namespaces_from_bytes(xml_bytes):
-    ET.register_namespace("p", P_NS)
-    ET.register_namespace("a", A_NS)
-    ET.register_namespace("r", R_NS)
-    seen = {}
-    for _, elem in ET.iterparse(io.BytesIO(xml_bytes), events=("start-ns",)):
-        prefix, uri = elem
-        if prefix not in seen:
-            seen[prefix] = uri
-    for prefix, uri in seen.items():
-        try:
-            ET.register_namespace(prefix, uri)
-        except ValueError:
-            pass
+def slide_parts(zf):
+    # Slides in the order of the presentation. The numbers in the file names can differ.
+    names = set(zf.namelist())
+    main, rels = "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels"
+    if main in names and rels in names:
+        targets = {}
+        for rel in ET.fromstring(zf.read(rels)):
+            target = rel.get("Target") or ""
+            targets[rel.get("Id")] = target.lstrip("/") if target.startswith("/") else "ppt/" + target
+        ids = ET.fromstring(zf.read(main)).findall(f"{{{P_NS}}}sldIdLst/{{{P_NS}}}sldId")
+        parts = [targets.get(i.get(f"{{{R_NS}}}id")) for i in ids]
+        parts = [p for p in parts if p in names]
+        if parts:
+            return parts
+    found = [(int(m.group(1)), m.group(0)) for m in (re.fullmatch(r"ppt/slides/slide(\d+)\.xml", n) for n in names) if m]
+    return [name for _, name in sorted(found)]
 
 def set_txbody_text(tx_body, new_text):
     first_ppr = None
     first_rpr = None
+    end_rpr = tx_body.find(f"{{{A_NS}}}p/{{{A_NS}}}endParaRPr")
     for p in tx_body.findall(f"{{{A_NS}}}p"):
         if first_ppr is None:
             ppr = p.find(f"{{{A_NS}}}pPr")
@@ -234,7 +246,7 @@ def set_txbody_text(tx_body, new_text):
     for p in list(tx_body.findall(f"{{{A_NS}}}p")):
         tx_body.remove(p)
 
-    for line in new_text.split("\n"):
+    for line in new_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         p_el = ET.SubElement(tx_body, f"{{{A_NS}}}p")
         if first_ppr is not None:
             p_el.append(copy.deepcopy(first_ppr))
@@ -242,9 +254,9 @@ def set_txbody_text(tx_body, new_text):
         if first_rpr is not None:
             r_el.append(copy.deepcopy(first_rpr))
         t_el = ET.SubElement(r_el, f"{{{A_NS}}}t")
-        if line != line.strip():
-            t_el.set(XML_SPACE, "preserve")
         t_el.text = line
+        if end_rpr is not None:
+            p_el.append(copy.deepcopy(end_rpr))
 
 def apply_rpr_style(rpr, font_color, font_name, font_size_pt, bold):
     if font_color is not None:
@@ -272,205 +284,98 @@ def apply_rpr_style(rpr, font_color, font_name, font_size_pt, bold):
     if bold is not None:
         rpr.set("b", "1" if bold else "0")
 
-payload = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
-path = os.path.abspath(payload["path"])
-edits = payload["edits"]
-reopen = payload.get("reopen")
-
-if not os.path.isfile(path):
-    sys.stderr.write(f"presentation not found: {path}\n")
-    sys.exit(1)
-
-if not zipfile.is_zipfile(path):
-    sys.stderr.write(f"invalid pptx (not a zip archive): {path}\n")
-    sys.exit(1)
-
-dirname = os.path.dirname(path) or "."
-basename = os.path.basename(path)
-lock_path = os.path.join(dirname, f".~lock.{basename}#")
-before_mtime_ns = os.stat(path).st_mtime_ns
-
-had_lock = os.path.lexists(lock_path)
-try:
-    pg = subprocess.run(["pgrep", "-f", "soffice.bin"], capture_output=True, text=True)
-    lo_pids = [int(p) for p in pg.stdout.split() if p.isdigit()]
-except OSError:
-    lo_pids = []
-if had_lock:
-    for pid in lo_pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        alive = []
-        for pid in lo_pids:
-            try:
-                os.kill(pid, 0)
-                alive.append(pid)
-            except OSError:
-                pass
-        if not alive:
-            break
-        time.sleep(0.1)
-    if os.path.lexists(lock_path):
-        try:
-            os.remove(lock_path)
-        except OSError:
-            pass
-
-fd, tmp_path = tempfile.mkstemp(prefix=".axp_pptx_", suffix=".pptx", dir=dirname)
-os.close(fd)
 shapes_updated = 0
 runs_updated = 0
-try:
-    with zipfile.ZipFile(path, "r") as zin:
-        entries = zin.infolist()
-        slide_map = {}
-        for info in entries:
-            m = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", info.filename)
-            if m:
-                slide_map[int(m.group(1))] = info.filename
-        if not slide_map:
-            sys.stderr.write("invalid pptx: no ppt/slides/slideN.xml entries\n")
-            sys.exit(1)
-        ordered_slides = sorted(slide_map)
-        parsed_slides = {}
+with zipfile.ZipFile(path, "r") as zin:
+    slide_map = dict(enumerate(slide_parts(zin), start=1))
+    if not slide_map:
+        sys.stderr.write("invalid pptx: no ppt/slides/slideN.xml entries\n")
+        sys.exit(1)
+    ordered_slides = sorted(slide_map)
+    parsed_slides = {}
 
-        def get_slide(num):
-            if num not in parsed_slides:
-                raw = zin.read(slide_map[num])
-                parsed_slides[num] = (raw, ET.fromstring(raw))
-            return parsed_slides[num]
+    def get_slide(num):
+        if num not in parsed_slides:
+            raw = zin.read(slide_map[num])
+            parsed_slides[num] = (raw, ET.fromstring(raw))
+        return parsed_slides[num]
 
-        for edit in edits:
-            slide_sel = edit["slide"]
-            is_all = isinstance(slide_sel, str) and slide_sel.lower() == "all"
-            if is_all:
-                target_slides = ordered_slides
+    for edit in edits:
+        slide_sel = edit["slide"]
+        is_all = isinstance(slide_sel, str) and slide_sel.lower() == "all"
+        if is_all:
+            target_slides = ordered_slides
+        else:
+            s_num = int(slide_sel)
+            if s_num not in slide_map:
+                sys.stderr.write(f"slide {s_num} not found (available: {ordered_slides})\n")
+                sys.exit(1)
+            target_slides = [s_num]
+
+        req_shape = edit.get("shape_index")
+        new_text = edit.get("text")
+        font_color = edit.get("font_color")
+        if font_color is not None:
+            font_color = font_color.lstrip("#").upper()
+        font_name = edit.get("font_name")
+        font_size_pt = edit.get("font_size_pt")
+        bold = edit.get("bold")
+        has_style = any(x is not None for x in (font_color, font_name, font_size_pt, bold))
+
+        for s_num in target_slides:
+            _, root = get_slide(s_num)
+            shapes = root.findall(f".//{{{P_NS}}}sp")
+            if req_shape is not None:
+                sh_idx = int(req_shape)
+                if sh_idx < 0 or sh_idx >= len(shapes):
+                    if not is_all:
+                        sys.stderr.write(
+                            f"shape_index {sh_idx} out of range on slide {s_num} (0..{len(shapes)})\n"
+                        )
+                        sys.exit(1)
+                    continue
+                target_shapes = [shapes[sh_idx]]
             else:
-                s_num = int(slide_sel)
-                if s_num not in slide_map:
-                    sys.stderr.write(f"slide {s_num} not found (available: {ordered_slides})\n")
-                    sys.exit(1)
-                target_slides = [s_num]
+                target_shapes = shapes
 
-            req_shape = edit.get("shape_index")
-            new_text = edit.get("text")
-            font_color = edit.get("font_color")
-            if font_color is not None:
-                font_color = font_color.lstrip("#").upper()
-            font_name = edit.get("font_name")
-            font_size_pt = edit.get("font_size_pt")
-            bold = edit.get("bold")
-            has_style = any(x is not None for x in (font_color, font_name, font_size_pt, bold))
+            for sp in target_shapes:
+                tx_body = sp.find(f"{{{P_NS}}}txBody")
+                if tx_body is None:
+                    continue
+                touched = False
+                if new_text is not None:
+                    set_txbody_text(tx_body, new_text)
+                    touched = True
+                if has_style:
+                    for p in tx_body.findall(f"{{{A_NS}}}p"):
+                        for run in list(p.findall(f"{{{A_NS}}}r")) + list(p.findall(f"{{{A_NS}}}fld")):
+                            rpr = run.find(f"{{{A_NS}}}rPr")
+                            if rpr is None:
+                                rpr = ET.Element(f"{{{A_NS}}}rPr")
+                                run.insert(0, rpr)
+                            apply_rpr_style(rpr, font_color, font_name, font_size_pt, bold)
+                            runs_updated += 1
+                            touched = True
+                if touched:
+                    shapes_updated += 1
 
-            for s_num in target_slides:
-                _, root = get_slide(s_num)
-                shapes = root.findall(f".//{{{P_NS}}}sp")
-                if req_shape is not None:
-                    sh_idx = int(req_shape)
-                    if sh_idx < 0 or sh_idx >= len(shapes):
-                        if not is_all:
-                            sys.stderr.write(
-                                f"shape_index {sh_idx} out of range on slide {s_num} (0..{len(shapes)})\n"
-                            )
-                            sys.exit(1)
-                        continue
-                    target_shapes = [shapes[sh_idx]]
-                else:
-                    target_shapes = shapes
+    modified_xml = {}
+    for s_num, (orig_bytes, root) in parsed_slides.items():
+        modified_xml[slide_map[s_num]] = to_xml(root, orig_bytes)
+    saved = save(zin, modified_xml)
 
-                for sp in target_shapes:
-                    tx_body = sp.find(f"{{{P_NS}}}txBody")
-                    if tx_body is None:
-                        continue
-                    touched = False
-                    if new_text is not None:
-                        set_txbody_text(tx_body, new_text)
-                        touched = True
-                    if has_style:
-                        for p in tx_body.findall(f"{{{A_NS}}}p"):
-                            for run in list(p.findall(f"{{{A_NS}}}r")) + list(p.findall(f"{{{A_NS}}}fld")):
-                                rpr = run.find(f"{{{A_NS}}}rPr")
-                                if rpr is None:
-                                    rpr = ET.Element(f"{{{A_NS}}}rPr")
-                                    run.insert(0, rpr)
-                                apply_rpr_style(rpr, font_color, font_name, font_size_pt, bold)
-                                runs_updated += 1
-                                touched = True
-                    if touched:
-                        shapes_updated += 1
-
-        modified_xml = {}
-        for s_num, (orig_bytes, root) in parsed_slides.items():
-            register_namespaces_from_bytes(orig_bytes)
-            modified_xml[slide_map[s_num]] = ET.tostring(
-                root, encoding="utf-8", xml_declaration=True
-            )
-
-        with zipfile.ZipFile(tmp_path, "w") as zout:
-            for info in entries:
-                data = modified_xml.get(info.filename)
-                if data is None:
-                    data = zin.read(info.filename)
-                zout.writestr(info, data, compress_type=info.compress_type)
-
-        with zipfile.ZipFile(tmp_path, "r") as zcheck:
-            bad = zcheck.testzip()
-            if bad is not None:
-                raise RuntimeError(f"corrupt zip entry after write: {bad}")
-
-    os.replace(tmp_path, path)
-finally:
-    if os.path.lexists(tmp_path):
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-
-should_reopen = reopen if reopen is not None else (had_lock or bool(lo_pids))
-reopened = False
-if should_reopen and shutil.which("libreoffice"):
-    proc = subprocess.Popen(
-        ["libreoffice", "--norestore", path],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        if os.path.lexists(lock_path) or proc.poll() is not None:
-            break
-        time.sleep(0.1)
-    reopened = True
-
-after_stat = os.stat(path)
-print(json.dumps({
-    "ok": True,
-    "result": {
-        "path": path,
-        "edits_applied": len(edits),
-        "slides_modified": len(modified_xml),
-        "shapes_updated": shapes_updated,
-        "runs_updated": runs_updated,
-    },
-    "verification": {
-        "verified": after_stat.st_mtime_ns >= before_mtime_ns,
-        "before_mtime_ns": before_mtime_ns,
-        "after_mtime_ns": after_stat.st_mtime_ns,
-        "after_size_bytes": after_stat.st_size,
-        "reopened": reopened,
-    },
-}, separators=(",", ":")))
+finish(saved, {
+    "slides_modified": len(modified_xml),
+    "shapes_updated": shapes_updated,
+    "runs_updated": runs_updated,
+})
 "##;
 
 /// Target slide selector for a [`SlideEdit`] operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SlideTarget {
-    /// 1-based slide number (e.g. `1` for `ppt/slides/slide1.xml`).
+    /// 1-based slide number, in the order of the presentation.
     Number(usize),
     /// Keyword `"all"` targeting every slide in the presentation.
     Keyword(String),
@@ -541,6 +446,17 @@ fn validate_and_normalize_slide_edit(edit: &mut SlideEdit) -> CuResult<()> {
             "`font_size_pt` must be a positive finite number <= 4000".to_string(),
         ));
     }
+
+    if let Some(text) = &edit.text {
+        validate_text("text", text)?;
+        if edit.shape_index.is_none() {
+            return Err(CuError::InvalidInput(
+                "`text` needs a `shape_index`; without one it would replace every text on the slide"
+                    .to_string(),
+            ));
+        }
+    }
+    validate_text("font_name", edit.font_name.as_deref().unwrap_or_default())?;
 
     if edit.text.is_none()
         && edit.font_color.is_none()
@@ -634,7 +550,13 @@ pub async fn edit_slides<B: ShellExecutor + ?Sized>(
         "edits": normalized,
         "reopen": reopen,
     });
-    run_python_json(backend, EDIT_SLIDES_SCRIPT, &payload, "office edit slides").await
+    run_python_json(
+        backend,
+        &edit_script(EDIT_SLIDES_SCRIPT),
+        &payload,
+        "office edit slides",
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -649,7 +571,7 @@ mod tests {
         EDIT_SLIDES_SCRIPT, INSPECT_SLIDES_SCRIPT, SlideEdit, SlideTarget,
         build_inspect_slides_payload, edit_slides, inspect_slides, parse_slide_edits,
     };
-    use crate::xlsx::build_python_command;
+    use crate::xlsx::{build_python_command, edit_script};
 
     struct LocalPythonShell;
 
@@ -792,6 +714,8 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
             json!([{ "slide": 0, "text": "x" }]),
             json!([{ "slide": "first", "text": "x" }]),
             json!([{ "slide": 1 }]),
+            json!([{ "slide": 1, "text": "x" }]),
+            json!([{ "slide": 1, "shape_index": 0, "text": "a\u{1}b" }]),
             json!([{ "slide": 1, "font_color": "12345" }]),
             json!([{ "slide": 1, "font_color": "GGGGGG" }]),
             json!([{ "slide": 1, "font_name": "   " }]),
@@ -837,7 +761,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
             ],
             "reopen": false
         });
-        let edit_cmd = build_python_command(EDIT_SLIDES_SCRIPT, &edit_payload)
+        let edit_cmd = build_python_command(&edit_script(EDIT_SLIDES_SCRIPT), &edit_payload)
             .expect("build edit slides command");
         assert!(
             edit_cmd.len() < 8000,
@@ -850,7 +774,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
     fn python_scripts_compile_cleanly() {
         for (name, script) in [
             ("INSPECT_SLIDES_SCRIPT", INSPECT_SLIDES_SCRIPT),
-            ("EDIT_SLIDES_SCRIPT", EDIT_SLIDES_SCRIPT),
+            ("EDIT_SLIDES_SCRIPT", &edit_script(EDIT_SLIDES_SCRIPT)),
         ] {
             let mut child = Command::new("python3")
                 .arg("-c")
@@ -1000,7 +924,7 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
         // Error case cleans up temp files
         let bad = vec![SlideEdit {
             slide: SlideTarget::Number(99),
-            shape_index: None,
+            shape_index: Some(0),
             text: Some("Nope".to_string()),
             font_color: None,
             font_name: None,
@@ -1015,16 +939,10 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
         let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
             .expect("read dir")
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".axp_pptx_"))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".axp_office_"))
             .collect();
         assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn edit_script_only_kills_soffice_when_had_lock() {
-        assert!(EDIT_SLIDES_SCRIPT.contains("if had_lock:"));
-        assert!(!EDIT_SLIDES_SCRIPT.contains("if had_lock or lo_pids:"));
     }
 }

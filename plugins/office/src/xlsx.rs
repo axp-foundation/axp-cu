@@ -179,9 +179,6 @@ print(json.dumps({
 "#;
 
 const EDIT_SCRIPT: &str = r#"
-import base64, io, json, os, re, shutil, signal, subprocess, sys, tempfile, time, zipfile
-import xml.etree.ElementTree as ET
-
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -191,15 +188,6 @@ def normalize_target(target):
     if t.startswith("xl/"):
         return t
     return "xl/" + t.lstrip("./")
-
-def register_namespaces_from_bytes(xml_bytes):
-    seen = {}
-    for _, elem in ET.iterparse(io.BytesIO(xml_bytes), events=("start-ns",)):
-        prefix, uri = elem
-        if prefix not in seen:
-            seen[prefix] = uri
-    for prefix, uri in seen.items():
-        ET.register_namespace(prefix, uri)
 
 def col_to_num(col_str):
     n = 0
@@ -213,298 +201,209 @@ def parse_cell_ref(ref):
         raise ValueError(f"invalid cell reference: {ref!r}")
     return col_to_num(m.group(1)), int(m.group(2))
 
-payload = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
-path = os.path.abspath(payload["path"])
 req_sheet = payload.get("sheet")
-edits = payload["edits"]
-reopen = payload.get("reopen")
-recalc_save = bool(payload.get("recalc_save", False))
 
-if not os.path.isfile(path):
-    sys.stderr.write(f"workbook not found: {path}\n")
-    sys.exit(1)
+with zipfile.ZipFile(path, "r") as zin:
+    names = set(zin.namelist())
+    if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+        sys.stderr.write("invalid xlsx: missing workbook.xml or rels\n")
+        sys.exit(1)
 
-dirname = os.path.dirname(path) or "."
-basename = os.path.basename(path)
-lock_path = os.path.join(dirname, f".~lock.{basename}#")
-before_mtime_ns = os.stat(path).st_mtime_ns
+    rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+    rel_map = {}
+    for rel in rels_root:
+        rid = rel.get("Id")
+        tgt = rel.get("Target")
+        if rid and tgt:
+            rel_map[rid] = normalize_target(tgt)
 
-# Close running LibreOffice instance if holding a lock or open on the file.
-had_lock = os.path.lexists(lock_path)
-try:
-    pg = subprocess.run(["pgrep", "-f", "soffice.bin"], capture_output=True, text=True)
-    lo_pids = [int(p) for p in pg.stdout.split() if p.isdigit()]
-except OSError:
-    lo_pids = []
-if had_lock or lo_pids:
-    for pid in lo_pids:
+    wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+    sheets_meta = []
+    for sh in wb_root.findall(f".//{{{MAIN_NS}}}sheets/{{{MAIN_NS}}}sheet"):
+        name = sh.get("name")
+        rid = sh.get(f"{{{REL_NS}}}id")
+        if name and rid and rid in rel_map:
+            sheets_meta.append((name, rel_map[rid]))
+
+    if not sheets_meta:
+        sys.stderr.write("no worksheets found in workbook\n")
+        sys.exit(1)
+
+    active_idx = 0
+    wb_view = wb_root.find(f".//{{{MAIN_NS}}}bookViews/{{{MAIN_NS}}}workbookView")
+    if wb_view is not None and wb_view.get("activeTab") is not None:
         try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        alive = []
-        for pid in lo_pids:
-            try:
-                os.kill(pid, 0)
-                alive.append(pid)
-            except OSError:
-                pass
-        if not alive:
-            break
-        time.sleep(0.1)
-    if os.path.lexists(lock_path):
-        try:
-            os.remove(lock_path)
-        except OSError:
-            pass
-
-fd, tmp_path = tempfile.mkstemp(prefix=".axp_xlsx_", suffix=".xlsx", dir=dirname)
-os.close(fd)
-try:
-    with zipfile.ZipFile(path, "r") as zin:
-        entries = zin.infolist()
-        names = {info.filename for info in entries}
-        if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
-            sys.stderr.write("invalid xlsx: missing workbook.xml or rels\n")
-            sys.exit(1)
-
-        rels_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
-        rel_map = {}
-        for rel in rels_root:
-            rid = rel.get("Id")
-            tgt = rel.get("Target")
-            if rid and tgt:
-                rel_map[rid] = normalize_target(tgt)
-
-        wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
-        sheets_meta = []
-        for sh in wb_root.findall(f".//{{{MAIN_NS}}}sheets/{{{MAIN_NS}}}sheet"):
-            name = sh.get("name")
-            rid = sh.get(f"{{{REL_NS}}}id")
-            if name and rid and rid in rel_map:
-                sheets_meta.append((name, rel_map[rid]))
-
-        if not sheets_meta:
-            sys.stderr.write("no worksheets found in workbook\n")
-            sys.exit(1)
-
-        active_idx = 0
-        wb_view = wb_root.find(f".//{{{MAIN_NS}}}bookViews/{{{MAIN_NS}}}workbookView")
-        if wb_view is not None and wb_view.get("activeTab") is not None:
-            try:
-                active_idx = int(wb_view.get("activeTab"))
-            except ValueError:
-                active_idx = 0
-        if active_idx < 0 or active_idx >= len(sheets_meta):
+            active_idx = int(wb_view.get("activeTab"))
+        except ValueError:
             active_idx = 0
+    if active_idx < 0 or active_idx >= len(sheets_meta):
+        active_idx = 0
 
-        if req_sheet is not None:
-            matched = [pair for pair in sheets_meta if pair[0] == req_sheet]
-            if not matched:
-                sheet_names = [s[0] for s in sheets_meta]
-                sys.stderr.write(f"sheet {req_sheet!r} not found; available: {sheet_names}\n")
-                sys.exit(1)
-            target_sheet, target_zip_path = matched[0]
-        else:
-            target_sheet, target_zip_path = sheets_meta[active_idx]
-
-        if target_zip_path not in names:
-            sys.stderr.write(f"worksheet entry missing in zip: {target_zip_path}\n")
+    if req_sheet is not None:
+        matched = [pair for pair in sheets_meta if pair[0] == req_sheet]
+        if not matched:
+            sheet_names = [s[0] for s in sheets_meta]
+            sys.stderr.write(f"sheet {req_sheet!r} not found; available: {sheet_names}\n")
             sys.exit(1)
+        target_sheet, target_zip_path = matched[0]
+    else:
+        target_sheet, target_zip_path = sheets_meta[active_idx]
 
-        has_shared_strings = "xl/sharedStrings.xml" in names
-        ss_bytes = zin.read("xl/sharedStrings.xml") if has_shared_strings else None
-        ss_root = ET.fromstring(ss_bytes) if ss_bytes is not None else None
-        plain_index = {}
-        ss_count = 0
-        ss_unique = 0
-        if ss_root is not None:
-            si_list = ss_root.findall(f"{{{MAIN_NS}}}si")
-            ss_unique = len(si_list)
-            try:
-                ss_count = int(ss_root.get("count", str(ss_unique)))
-            except ValueError:
-                ss_count = ss_unique
-            for idx, si in enumerate(si_list):
-                children = list(si)
-                if len(children) == 1 and children[0].tag == f"{{{MAIN_NS}}}t":
-                    txt = children[0].text or ""
-                    if txt not in plain_index:
-                        plain_index[txt] = idx
-        ss_modified = False
+    if target_zip_path not in names:
+        sys.stderr.write(f"worksheet entry missing in zip: {target_zip_path}\n")
+        sys.exit(1)
 
-        ws_bytes = zin.read(target_zip_path)
-        ws_root = ET.fromstring(ws_bytes)
-        sheet_data = ws_root.find(f"{{{MAIN_NS}}}sheetData")
-        if sheet_data is None:
-            sheet_data = ET.SubElement(ws_root, f"{{{MAIN_NS}}}sheetData")
+    has_shared_strings = "xl/sharedStrings.xml" in names
+    ss_bytes = zin.read("xl/sharedStrings.xml") if has_shared_strings else None
+    ss_root = ET.fromstring(ss_bytes) if ss_bytes is not None else None
+    plain_index = {}
+    ss_count = 0
+    ss_unique = 0
+    if ss_root is not None:
+        si_list = ss_root.findall(f"{{{MAIN_NS}}}si")
+        ss_unique = len(si_list)
+        try:
+            ss_count = int(ss_root.get("count", str(ss_unique)))
+        except ValueError:
+            ss_count = ss_unique
+        for idx, si in enumerate(si_list):
+            children = list(si)
+            if len(children) == 1 and children[0].tag == f"{{{MAIN_NS}}}t":
+                txt = children[0].text or ""
+                if txt not in plain_index:
+                    plain_index[txt] = idx
+    ss_modified = False
 
-        row_map = {}
-        for row_el in sheet_data.findall(f"{{{MAIN_NS}}}row"):
-            r_attr = row_el.get("r")
-            if r_attr and r_attr.isdigit():
-                row_map[int(r_attr)] = row_el
+    ws_bytes = zin.read(target_zip_path)
+    ws_root = ET.fromstring(ws_bytes)
+    sheet_data = ws_root.find(f"{{{MAIN_NS}}}sheetData")
+    if sheet_data is None:
+        sheet_data = ET.SubElement(ws_root, f"{{{MAIN_NS}}}sheetData")
 
-        def get_or_insert_row(row_num):
-            if row_num in row_map:
-                return row_map[row_num]
-            new_row = ET.Element(f"{{{MAIN_NS}}}row", {"r": str(row_num)})
-            children = list(sheet_data)
-            insert_idx = len(children)
-            for idx, child in enumerate(children):
-                if child.tag == f"{{{MAIN_NS}}}row":
-                    r_val = child.get("r")
-                    if r_val and r_val.isdigit() and int(r_val) > row_num:
+    row_map = {}
+    for row_el in sheet_data.findall(f"{{{MAIN_NS}}}row"):
+        r_attr = row_el.get("r")
+        if r_attr and r_attr.isdigit():
+            row_map[int(r_attr)] = row_el
+
+    def get_or_insert_row(row_num):
+        if row_num in row_map:
+            return row_map[row_num]
+        new_row = ET.Element(f"{{{MAIN_NS}}}row", {"r": str(row_num)})
+        children = list(sheet_data)
+        insert_idx = len(children)
+        for idx, child in enumerate(children):
+            if child.tag == f"{{{MAIN_NS}}}row":
+                r_val = child.get("r")
+                if r_val and r_val.isdigit() and int(r_val) > row_num:
+                    insert_idx = idx
+                    break
+        sheet_data.insert(insert_idx, new_row)
+        row_map[row_num] = new_row
+        return new_row
+
+    def get_or_insert_cell(row_el, cell_ref, col_num):
+        children = list(row_el)
+        insert_idx = len(children)
+        for idx, child in enumerate(children):
+            if child.tag == f"{{{MAIN_NS}}}c":
+                cref = child.get("r", "")
+                if cref == cell_ref:
+                    return child
+                try:
+                    c_col, _ = parse_cell_ref(cref)
+                    if c_col > col_num:
                         insert_idx = idx
                         break
-            sheet_data.insert(insert_idx, new_row)
-            row_map[row_num] = new_row
-            return new_row
+                except ValueError:
+                    pass
+        new_cell = ET.Element(f"{{{MAIN_NS}}}c", {"r": cell_ref})
+        row_el.insert(insert_idx, new_cell)
+        return new_cell
 
-        def get_or_insert_cell(row_el, cell_ref, col_num):
-            children = list(row_el)
-            insert_idx = len(children)
-            for idx, child in enumerate(children):
-                if child.tag == f"{{{MAIN_NS}}}c":
-                    cref = child.get("r", "")
-                    if cref == cell_ref:
-                        return child
-                    try:
-                        c_col, _ = parse_cell_ref(cref)
-                        if c_col > col_num:
-                            insert_idx = idx
-                            break
-                    except ValueError:
-                        pass
-            new_cell = ET.Element(f"{{{MAIN_NS}}}c", {"r": cell_ref})
-            row_el.insert(insert_idx, new_cell)
-            return new_cell
+    lost_formula = False
+    for edit in edits:
+        cell_ref = edit["cell"]
+        col_num, row_num = parse_cell_ref(cell_ref)
+        row_el = get_or_insert_row(row_num)
+        c_el = get_or_insert_cell(row_el, cell_ref, col_num)
 
-        for edit in edits:
-            cell_ref = edit["cell"]
-            col_num, row_num = parse_cell_ref(cell_ref)
-            row_el = get_or_insert_row(row_num)
-            c_el = get_or_insert_cell(row_el, cell_ref, col_num)
+        lost_formula = lost_formula or c_el.find(f"{{{MAIN_NS}}}f") is not None
+        for tag_name in ("f", "v", "is"):
+            for old_child in list(c_el.findall(f"{{{MAIN_NS}}}{tag_name}")):
+                c_el.remove(old_child)
 
-            for tag_name in ("f", "v", "is"):
-                for old_child in list(c_el.findall(f"{{{MAIN_NS}}}{tag_name}")):
-                    c_el.remove(old_child)
-
-            formula = edit.get("formula")
-            if formula is not None:
-                f_text = formula[1:] if formula.startswith("=") else formula
+        formula = edit.get("formula")
+        if formula is not None:
+            f_text = formula[1:] if formula.startswith("=") else formula
+            c_el.attrib.pop("t", None)
+            f_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}f")
+            f_el.text = f_text
+        else:
+            val = edit.get("value")
+            if val is None:
                 c_el.attrib.pop("t", None)
-                f_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}f")
-                f_el.text = f_text
+            elif isinstance(val, bool):
+                c_el.set("t", "b")
+                v_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}v")
+                v_el.text = "1" if val else "0"
+            elif isinstance(val, (int, float)):
+                c_el.attrib.pop("t", None)
+                v_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}v")
+                v_el.text = str(val)
             else:
-                val = edit.get("value")
-                if val is None:
-                    c_el.attrib.pop("t", None)
-                elif isinstance(val, bool):
-                    c_el.set("t", "b")
-                    v_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}v")
-                    v_el.text = "1" if val else "0"
-                elif isinstance(val, (int, float)):
-                    c_el.attrib.pop("t", None)
-                    v_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}v")
-                    v_el.text = str(val)
-                else:
-                    s_val = str(val)
-                    if ss_root is not None:
-                        if s_val in plain_index:
-                            s_idx = plain_index[s_val]
-                        else:
-                            si_el = ET.SubElement(ss_root, f"{{{MAIN_NS}}}si")
-                            t_el = ET.SubElement(si_el, f"{{{MAIN_NS}}}t")
-                            if s_val != s_val.strip():
-                                t_el.set(XML_SPACE, "preserve")
-                            t_el.text = s_val
-                            s_idx = ss_unique
-                            plain_index[s_val] = s_idx
-                            ss_unique += 1
-                        ss_count += 1
-                        ss_root.set("count", str(ss_count))
-                        ss_root.set("uniqueCount", str(ss_unique))
-                        ss_modified = True
-                        c_el.set("t", "s")
-                        v_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}v")
-                        v_el.text = str(s_idx)
+                s_val = str(val)
+                if ss_root is not None:
+                    if s_val in plain_index:
+                        s_idx = plain_index[s_val]
                     else:
-                        c_el.set("t", "inlineStr")
-                        is_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}is")
-                        t_el = ET.SubElement(is_el, f"{{{MAIN_NS}}}t")
+                        si_el = ET.SubElement(ss_root, f"{{{MAIN_NS}}}si")
+                        t_el = ET.SubElement(si_el, f"{{{MAIN_NS}}}t")
                         if s_val != s_val.strip():
                             t_el.set(XML_SPACE, "preserve")
                         t_el.text = s_val
-
-        register_namespaces_from_bytes(ws_bytes)
-        new_ws_bytes = ET.tostring(ws_root, encoding="utf-8", xml_declaration=True)
-
-        new_ss_bytes = None
-        if ss_modified and ss_bytes is not None and ss_root is not None:
-            register_namespaces_from_bytes(ss_bytes)
-            new_ss_bytes = ET.tostring(ss_root, encoding="utf-8", xml_declaration=True)
-
-        with zipfile.ZipFile(tmp_path, "w") as zout:
-            for info in entries:
-                if info.filename == target_zip_path:
-                    data = new_ws_bytes
-                elif new_ss_bytes is not None and info.filename == "xl/sharedStrings.xml":
-                    data = new_ss_bytes
+                        s_idx = ss_unique
+                        plain_index[s_val] = s_idx
+                        ss_unique += 1
+                    ss_count += 1
+                    ss_root.set("count", str(ss_count))
+                    ss_root.set("uniqueCount", str(ss_unique))
+                    ss_modified = True
+                    c_el.set("t", "s")
+                    v_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}v")
+                    v_el.text = str(s_idx)
                 else:
-                    data = zin.read(info.filename)
-                zout.writestr(info, data, compress_type=info.compress_type)
+                    c_el.set("t", "inlineStr")
+                    is_el = ET.SubElement(c_el, f"{{{MAIN_NS}}}is")
+                    t_el = ET.SubElement(is_el, f"{{{MAIN_NS}}}t")
+                    if s_val != s_val.strip():
+                        t_el.set(XML_SPACE, "preserve")
+                    t_el.text = s_val
 
-        with zipfile.ZipFile(tmp_path, "r") as zcheck:
-            bad = zcheck.testzip()
-            if bad is not None:
-                raise RuntimeError(f"corrupt zip entry after write: {bad}")
+    # Cells can share one formula, which only the first of them holds.
+    shared = [f for f in sheet_data.iter(f"{{{MAIN_NS}}}f") if f.get("t") == "shared"]
+    held = {f.get("si") for f in shared if f.text}
+    if any(f.get("si") not in held for f in shared):
+        fail("an edited cell holds a formula that other cells share; set those cells in the same edit")
 
-    os.replace(tmp_path, path)
-finally:
-    if os.path.exists(tmp_path):
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+    changed = {target_zip_path: to_xml(ws_root, ws_bytes)}
+    if ss_modified:
+        changed["xl/sharedStrings.xml"] = to_xml(ss_root, ss_bytes)
+    # The calculation order names the cells that have formulas. Excel rebuilds it.
+    chain = "xl/calcChain.xml"
+    removed = ()
+    if lost_formula and chain in names:
+        removed = (chain,)
+        for part, attr in (("[Content_Types].xml", "PartName"), ("xl/_rels/workbook.xml.rels", "Target")):
+            raw = zin.read(part)
+            root = ET.fromstring(raw)
+            for el in list(root):
+                if (el.get(attr) or "").endswith("calcChain.xml"):
+                    root.remove(el)
+            changed[part] = to_xml(root, raw)
+    saved = save(zin, changed, removed)
 
-should_reopen = reopen if reopen is not None else (had_lock or bool(lo_pids))
-reopened = False
-if should_reopen and shutil.which("libreoffice"):
-    proc = subprocess.Popen(
-        ["libreoffice", "--norestore", path],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        if os.path.lexists(lock_path) or proc.poll() is not None:
-            break
-        time.sleep(0.1)
-    reopened = True
-    if recalc_save and shutil.which("xdotool"):
-        time.sleep(0.4)
-        subprocess.run(["xdotool", "key", "ctrl+s"], capture_output=True)
-
-after_stat = os.stat(path)
-print(json.dumps({
-    "ok": True,
-    "result": {
-        "path": path,
-        "sheet": target_sheet,
-        "edits_applied": len(edits),
-    },
-    "verification": {
-        "verified": after_stat.st_mtime_ns >= before_mtime_ns,
-        "before_mtime_ns": before_mtime_ns,
-        "after_mtime_ns": after_stat.st_mtime_ns,
-        "after_size_bytes": after_stat.st_size,
-        "reopened": reopened,
-    },
-}, separators=(",", ":")))
+finish(saved, {"sheet": target_sheet}, bool(payload.get("recalc_save", False)))
 "#;
 
 /// Single cell edit request for [`edit_cells`].
@@ -573,6 +472,28 @@ pub(crate) fn optional_usize_range(
             }
             Ok(n)
         }
+    }
+}
+
+/// Shared start of the edit scripts: loading, saving in one step, and reopening.
+const EDIT_COMMON: &str = include_str!("common.py");
+
+/// Returns the complete text of an edit script.
+pub(crate) fn edit_script(script: &str) -> String {
+    format!("{EDIT_COMMON}{script}")
+}
+
+/// Refuses characters that an Office file cannot hold.
+pub(crate) fn validate_text(field: &str, text: &str) -> CuResult<()> {
+    let forbidden = |c: char| {
+        (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')
+    };
+    match text.chars().find(|c| forbidden(*c)) {
+        Some(c) => Err(CuError::InvalidInput(format!(
+            "`{field}` contains the control character U+{:04X}, which an Office file cannot hold",
+            u32::from(c)
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -776,7 +697,17 @@ pub async fn edit_cells<B: ShellExecutor + ?Sized>(
                 "edit for cell {cell} must specify `value` or `formula`"
             )));
         }
+        match &edit.value {
+            Some(Value::String(text)) => validate_text("value", text)?,
+            Some(Value::Array(_) | Value::Object(_)) => {
+                return Err(CuError::InvalidInput(format!(
+                    "`value` for cell {cell} must be a string, number or boolean"
+                )));
+            }
+            _ => {}
+        }
         if let Some(formula) = &edit.formula {
+            validate_text("formula", formula)?;
             if formula.trim().is_empty() {
                 return Err(CuError::InvalidInput(format!(
                     "formula for cell {cell} must not be empty"
@@ -798,7 +729,7 @@ pub async fn edit_cells<B: ShellExecutor + ?Sized>(
         "reopen": reopen,
         "recalc_save": recalc_save,
     });
-    run_python_json(backend, EDIT_SCRIPT, &payload, "office edit").await
+    run_python_json(backend, &edit_script(EDIT_SCRIPT), &payload, "office edit").await
 }
 
 #[cfg(test)]
