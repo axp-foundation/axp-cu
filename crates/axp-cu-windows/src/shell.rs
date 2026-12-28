@@ -36,14 +36,50 @@ pub(crate) fn powershell_command() -> tokio::process::Command {
     cmd
 }
 
+/// Longest script passed as an argument. A Windows command line holds 32,767 characters.
+#[cfg(any(test, target_os = "windows"))]
+const MAX_SCRIPT_ARG_CHARS: usize = 32_000;
+
+/// Runs the script that PowerShell receives through its standard input.
+#[cfg(target_os = "windows")]
+const RUN_SCRIPT_FROM_STDIN: &str = ". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))))";
+
+/// Returns whether `script` still fits on a command line once quotes and backslashes are escaped.
+#[cfg(any(test, target_os = "windows"))]
+fn fits_command_line(script: &str) -> bool {
+    let escapes = script.matches(['"', '\\']).count();
+    script.encode_utf16().count() + escapes <= MAX_SCRIPT_ARG_CHARS
+}
+
+#[cfg(target_os = "windows")]
+async fn powershell_output(script: &str) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut cmd = powershell_command();
+    cmd.kill_on_drop(true);
+    if fits_command_line(script) {
+        return cmd.args(powershell_args(script)).output().await;
+    }
+    // `-Command` exits with 1 when the last command failed. A script block does not pass that on.
+    let input = base64::engine::general_purpose::STANDARD
+        .encode(format!("{script}\nif (-not $?) {{ exit 1 }}"));
+    let mut child = cmd
+        .args(powershell_args(RUN_SCRIPT_FROM_STDIN))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).await?;
+    }
+    child.wait_with_output().await
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) async fn run_powershell(script: &str, timeout_secs: u64) -> CuResult<ExecResult> {
     use std::time::Duration;
 
-    let fut = powershell_command()
-        .args(powershell_args(script))
-        .kill_on_drop(true)
-        .output();
+    let fut = powershell_output(script);
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
         .await
@@ -95,6 +131,28 @@ mod tests {
             args,
             ["-NoProfile", "-NonInteractive", "-Command", "Get-Date"]
         );
+    }
+
+    #[test]
+    fn long_scripts_do_not_fit_the_command_line() {
+        assert!(fits_command_line(&"a".repeat(MAX_SCRIPT_ARG_CHARS)));
+        assert!(!fits_command_line(&"a".repeat(MAX_SCRIPT_ARG_CHARS + 1)));
+        assert!(!fits_command_line(&"\"".repeat(20_000)));
+        assert!(!fits_command_line(&"\u{1f680}".repeat(20_000)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn runs_scripts_longer_than_a_command_line() {
+        let text = "\u{e9}\u{4f60}\"\\".repeat(25_000);
+        let res = exec_shell(&format!("('{text}').Length")).await.unwrap();
+        assert_eq!((res.output.trim(), res.returncode), ("100000", 0));
+        for (last, code) in [("Get-Item C:/no-such-file", 1), ("exit 3", 3), ("'ok'", 0)] {
+            let res = exec_shell(&format!("$null = '{text}'; {last}"))
+                .await
+                .unwrap();
+            assert_eq!(res.returncode, code, "{last}");
+        }
     }
 
     #[tokio::test]
