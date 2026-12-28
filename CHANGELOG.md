@@ -8,6 +8,8 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Security
 - Viewing the screen over the network now requires signing in when the server is protected by a token.
+- Live screen views now end when the session ends, and need permission to see the screen.
+- The voice tools no longer replace files that are not audio files.
 - Updated third-party libraries that had known security problems.
 
 ### Fixed
@@ -18,6 +20,10 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 - Pasting text no longer inserts the old clipboard content when a program is slow or the clipboard is busy.
 - Opening a web page that cannot be loaded is now reported as an error.
 - Commands that take too long are now stopped completely on Linux and macOS, and starting a program in the background no longer waits for it to end.
+- Editing Word, Excel and PowerPoint files keeps pictures, links, notes and formatting, and Office opens the edited files without a repair message.
+- Editing a file closes LibreOffice only when that file is open in it, and only when the edit is ready to be saved.
+- PowerPoint slides are numbered in the order in which they are shown. Changing a text needs the number of its text box, so one edit no longer replaces every text on a slide.
+- Buttons are chosen by whole words, so "OK" is no longer found inside "token".
 - Number boxes and fields such as "Shipping" show their value again on Windows.
 
 ## [0.20.0] - 2026-12-22

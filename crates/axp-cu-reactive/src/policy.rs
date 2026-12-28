@@ -82,6 +82,21 @@ pub trait ActionPolicy: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct LabelMatchPolicy;
 
+/// Whether `text` contains `words` as whole words, so that "ok" is not found in "token".
+fn contains_words(text: &str, words: &str) -> bool {
+    let joined = |a: Option<char>, b: Option<char>| {
+        a.zip(b)
+            .is_some_and(|(a, b)| a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric())
+    };
+    text.match_indices(words).any(|(at, found)| {
+        !joined(text[..at].chars().next_back(), words.chars().next())
+            && !joined(
+                words.chars().next_back(),
+                text[at + found.len()..].chars().next(),
+            )
+    })
+}
+
 impl LabelMatchPolicy {
     /// Creates a new [`LabelMatchPolicy`].
     #[must_use]
@@ -114,7 +129,8 @@ impl ActionPolicy for LabelMatchPolicy {
                 let label_match = c.label.as_deref().is_some_and(|l| {
                     let l_lower = l.trim().to_ascii_lowercase();
                     !l_lower.is_empty()
-                        && (goal_lower.contains(&l_lower) || l_lower.contains(&goal_lower))
+                        && (contains_words(&goal_lower, &l_lower)
+                            || contains_words(&l_lower, &goal_lower))
                 });
                 let role_match = c.role.as_deref().is_some_and(|r| {
                     let r_lower = r.trim().to_ascii_lowercase();
@@ -182,6 +198,24 @@ mod tests {
             label: label.map(str::to_string),
             bbox: None,
             prior_confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn labels_match_whole_words_only() {
+        for (text, words, expected) in [
+            ("click ok", "ok", true),
+            ("copy the token", "ok", false),
+            ("save as...", "save", true),
+            ("open a file", "a", true),
+            ("save", "a", false),
+            ("点击确定按钮", "确定", true),
+        ] {
+            assert_eq!(
+                super::contains_words(text, words),
+                expected,
+                "{text} / {words}"
+            );
         }
     }
 

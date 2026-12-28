@@ -60,14 +60,11 @@ pub(crate) async fn post_execute(
                 .get("returncode")
                 .and_then(Value::as_i64)
                 .and_then(|n| i32::try_from(n).ok())
-                .unwrap_or(0),
+                .ok_or_else(|| {
+                    CuError::Protocol(format!("POST {url} returned no valid 'returncode'"))
+                })?,
         }),
-        Err(_) => Ok(ExecResult {
-            status: "ok".to_string(),
-            output: text,
-            error: String::new(),
-            returncode: 0,
-        }),
+        Err(e) => Err(CuError::Protocol(format!("invalid JSON from {url}: {e}"))),
     }
 }
 

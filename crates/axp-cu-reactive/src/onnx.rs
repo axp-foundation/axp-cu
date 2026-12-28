@@ -209,6 +209,8 @@ pub fn decode_yolov8(
     let max_h = frame_height as f32;
 
     let mut best: Option<GroundingTarget> = None;
+    // The raw score, because `confidence` is limited to 1.
+    let mut best_raw = f32::NEG_INFINITY;
 
     for a in 0..anchors {
         let mut best_score = f32::NEG_INFINITY;
@@ -221,7 +223,7 @@ pub fn decode_yolov8(
         if !best_score.is_finite() || best_score < confidence_threshold {
             continue;
         }
-        if best.as_ref().is_some_and(|b| best_score <= b.confidence) {
+        if best_score <= best_raw {
             continue;
         }
 
@@ -238,6 +240,7 @@ pub fn decode_yolov8(
         let scaled_w = (w * scale_x).max(0.0);
         let scaled_h = (h * scale_y).max(0.0);
 
+        best_raw = best_score;
         best = Some(GroundingTarget {
             x: scaled_cx,
             y: scaled_cy,
