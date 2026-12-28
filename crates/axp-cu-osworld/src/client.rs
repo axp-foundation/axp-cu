@@ -970,14 +970,14 @@ impl InputInjector for OsWorldBackend {
                 });
             }
             let mut lines = Vec::with_capacity(buttons.len() + keys.len());
-            for button in buttons {
+            for button in &buttons {
                 lines.push(format!(
                     "pyautogui.mouseUp(button={})",
                     python_str_literal(button.as_str())
                 ));
             }
-            for key in keys.into_iter().rev() {
-                if let Ok(py_key) = normalize_pyautogui_key(&key) {
+            for key in keys.iter().rev() {
+                if let Ok(py_key) = normalize_pyautogui_key(key) {
                     lines.push(format!("pyautogui.keyUp({})", python_str_literal(&py_key)));
                 }
             }
@@ -991,7 +991,21 @@ impl InputInjector for OsWorldBackend {
             }
             let code = lines.join("\n");
             let payload = Self::py_execute_payload(&code);
-            check_exec_result(post_execute(&self.client, &self.vm_url, &payload).await?)
+            let released = post_execute(&self.client, &self.vm_url, &payload)
+                .await
+                .and_then(check_exec_result);
+            if released.is_err()
+                && let Ok(mut st) = self.input_state.lock()
+            {
+                // Still held, so the next call tries again.
+                for button in buttons {
+                    st.set_button_down(button);
+                }
+                for key in &keys {
+                    st.set_key_down(key);
+                }
+            }
+            released
         })
     }
 }
@@ -1332,6 +1346,44 @@ impl WindowManager for OsWorldBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inputs_that_could_not_be_released_stay_held() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        // Answers the first call with a page instead of a result, and the second one well.
+        let server = std::thread::spawn(move || {
+            for body in [
+                "<html>busy</html>",
+                r#"{"status":"success","returncode":0}"#,
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).expect("read");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("answer");
+            }
+        });
+        let backend = OsWorldBackend::new(url).expect("backend");
+        let held = || backend.input_state.lock().expect("state").held_keys();
+        backend
+            .input_state
+            .lock()
+            .expect("state")
+            .set_key_down("shift");
+
+        assert!(backend.release_all_inputs().await.is_err());
+        assert_eq!(held(), ["shift"]);
+        backend.release_all_inputs().await.expect("second try");
+        assert!(held().is_empty());
+        server.join().expect("server");
+    }
 
     #[test]
     fn normalizes_pyautogui_keys_and_builds_atomic_scripts() {

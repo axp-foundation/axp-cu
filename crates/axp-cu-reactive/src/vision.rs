@@ -30,7 +30,8 @@ pub struct DetectedTarget {
     pub detect_us: u64,
 }
 
-/// Scans an RGB8 buffer for the grid cell with highest average `B - max(R, G)`
+/// Scans an RGB8 buffer for the grid cell with the strongest average color,
+/// `max(R, G, B) - min(R, G, B)`,
 /// exceeding `spec.min_blue_dominance`, sampling cell interiors to skip 1px gridlines.
 pub fn detect_grid_target_from_rgb(
     width: u32,
