@@ -2,7 +2,7 @@ use axp_cu_core::{CuError, CuResult, ShellExecutor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::xlsx::run_python_json;
+use crate::xlsx::{edit_script, run_python_json, validate_text};
 
 const INSPECT_DOC_SCRIPT: &str = r#"
 import base64, json, os, subprocess, sys, zipfile
@@ -10,17 +10,28 @@ import xml.etree.ElementTree as ET
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
-def extract_p_text(p_el):
+def own_elements(p_el):
+    # Everything of the paragraph itself, without its settings and without the paragraphs
+    # of a text box in it.
+    for child in p_el:
+        if child.tag in (f"{{{W_NS}}}pPr", f"{{{W_NS}}}txbxContent"):
+            continue
+        yield child
+        yield from own_elements(child)
+
+BREAKS = {f"{{{W_NS}}}tab": "\t", f"{{{W_NS}}}br": "\n", f"{{{W_NS}}}cr": "\n"}
+
+def text_parts(p_el):
     parts = []
-    for elem in p_el.iter():
+    for elem in own_elements(p_el):
         if elem.tag == f"{{{W_NS}}}t":
-            if elem.text:
-                parts.append(elem.text)
-        elif elem.tag == f"{{{W_NS}}}tab":
-            parts.append("\t")
-        elif elem.tag in (f"{{{W_NS}}}br", f"{{{W_NS}}}cr"):
-            parts.append("\n")
-    return "".join(parts)
+            parts.append((elem, elem.text or ""))
+        elif elem.tag in BREAKS:
+            parts.append((elem, BREAKS[elem.tag]))
+    return parts
+
+def extract_p_text(p_el):
+    return "".join(text for _, text in text_parts(p_el))
 
 def extract_p_style(p_el):
     ppr = p_el.find(f"{{{W_NS}}}pPr")
@@ -89,6 +100,13 @@ with zipfile.ZipFile(path, "r") as zf:
                 entry["style"] = style_val
             if is_heading:
                 entry["heading"] = True
+            boxes = [
+                "\n".join(extract_p_text(p) for p in box.findall(f"{{{W_NS}}}p"))
+                for box in child.iter(f"{{{W_NS}}}txbxContent")
+            ]
+            if boxes:
+                # Files keep a second copy of a text box for old programs.
+                entry["text_boxes"] = list(dict.fromkeys(boxes))
             blocks.append(entry)
             p_idx += 1
         elif child.tag == f"{{{W_NS}}}tbl":
@@ -129,56 +147,118 @@ print(json.dumps({
 "#;
 
 const EDIT_DOC_SCRIPT: &str = r#"
-import base64, copy, io, json, os, shutil, signal, subprocess, sys, tempfile, time, zipfile
-import xml.etree.ElementTree as ET
-
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
-def register_namespaces_from_bytes(xml_bytes):
-    seen = {}
-    for _, elem in ET.iterparse(io.BytesIO(xml_bytes), events=("start-ns",)):
-        prefix, uri = elem
-        if prefix not in seen:
-            seen[prefix] = uri
-    for prefix, uri in seen.items():
-        try:
-            ET.register_namespace(prefix, uri)
-        except ValueError:
-            pass
+def own_elements(p_el):
+    # Everything of the paragraph itself, without its settings and without the paragraphs
+    # of a text box in it.
+    for child in p_el:
+        if child.tag in (f"{{{W_NS}}}pPr", f"{{{W_NS}}}txbxContent"):
+            continue
+        yield child
+        yield from own_elements(child)
+
+BREAKS = {f"{{{W_NS}}}tab": "\t", f"{{{W_NS}}}br": "\n", f"{{{W_NS}}}cr": "\n"}
+
+def text_parts(p_el):
+    parts = []
+    for elem in own_elements(p_el):
+        if elem.tag == f"{{{W_NS}}}t":
+            parts.append((elem, elem.text or ""))
+        elif elem.tag in BREAKS:
+            parts.append((elem, BREAKS[elem.tag]))
+    return parts
 
 def extract_p_text(p_el):
-    parts = []
-    for elem in p_el.iter():
-        if elem.tag == f"{{{W_NS}}}t":
-            if elem.text:
-                parts.append(elem.text)
-        elif elem.tag == f"{{{W_NS}}}tab":
-            parts.append("\t")
-        elif elem.tag in (f"{{{W_NS}}}br", f"{{{W_NS}}}cr"):
-            parts.append("\n")
-    return "".join(parts)
+    return "".join(text for _, text in text_parts(p_el))
+
+def write_text(parent, at, text):
+    # Puts text at position `at` of a run, with elements for tabs and line breaks.
+    for piece in re.split(r"([\t\n])", text):
+        if not piece:
+            continue
+        if piece == "\t":
+            el = ET.Element(f"{{{W_NS}}}tab")
+        elif piece == "\n":
+            el = ET.Element(f"{{{W_NS}}}br")
+        else:
+            el = ET.Element(f"{{{W_NS}}}t")
+            el.text = piece
+            if piece != piece.strip():
+                el.set(XML_SPACE, "preserve")
+        parent.insert(at, el)
+        at += 1
+
+def replace_in_p(p_el, find, repl, limit):
+    # Changes only the text that matches, so formatting, pictures, links and notes stay.
+    parts = text_parts(p_el)
+    full = "".join(text for _, text in parts)
+    found = []
+    at = full.find(find)
+    while at >= 0 and (limit is None or len(found) < limit):
+        found.append(at)
+        at = full.find(find, at + len(find))
+    if not found:
+        return 0
+    texts = [text for _, text in parts]
+    for start in reversed(found):
+        end = start + len(find)
+        pos = 0
+        first = True
+        for i, (_, orig) in enumerate(parts):
+            a, b = max(start, pos), min(end, pos + len(orig))
+            if a < b:
+                texts[i] = texts[i][: a - pos] + (repl if first else "") + texts[i][b - pos :]
+                first = False
+            pos += len(orig)
+    parents = {c: p for p in p_el.iter() for c in p}
+    for (elem, orig), text in zip(parts, texts):
+        if text != orig:
+            parent = parents[elem]
+            at = list(parent).index(elem)
+            parent.remove(elem)
+            write_text(parent, at, text)
+    return len(found)
 
 def set_p_text(p_el, new_text):
-    ppr = p_el.find(f"{{{W_NS}}}pPr")
-    first_rpr = None
-    for r in p_el.findall(f"{{{W_NS}}}r"):
-        rpr = r.find(f"{{{W_NS}}}rPr")
-        if rpr is not None:
-            first_rpr = copy.deepcopy(rpr)
-            break
-
-    for child in list(p_el):
-        if child is not ppr:
-            p_el.remove(child)
-
-    r_el = ET.SubElement(p_el, f"{{{W_NS}}}r")
-    if first_rpr is not None:
-        r_el.append(first_rpr)
-    t_el = ET.SubElement(r_el, f"{{{W_NS}}}t")
-    if new_text != new_text.strip():
-        t_el.set(XML_SPACE, "preserve")
-    t_el.text = new_text
+    # Replaces the text of the paragraph. Pictures, notes and bookmarks stay.
+    run_tag = f"{{{W_NS}}}r"
+    parents = {c: p for p in p_el.iter() for c in p}
+    first_run = p_el.find(run_tag)
+    rpr = first_run.find(f"{{{W_NS}}}rPr") if first_run is not None else None
+    pages = [e for e in p_el.iter(f"{{{W_NS}}}br") if e.get(f"{{{W_NS}}}type") in ("page", "column")]
+    drop = [elem for elem, _ in text_parts(p_el) if elem not in pages]
+    marks = [e for e in own_elements(p_el) if e.tag == f"{{{W_NS}}}fldChar"]
+    kinds = [m.get(f"{{{W_NS}}}fldCharType") for m in marks]
+    if kinds.count("begin") == kinds.count("end"):
+        drop += marks
+        drop += [e for e in own_elements(p_el) if e.tag == f"{{{W_NS}}}instrText"]
+    at = None
+    for elem in drop:
+        top = elem
+        while parents[top] is not p_el:
+            top = parents[top]
+        idx = list(p_el).index(top)
+        at = idx if at is None else min(at, idx)
+    r_el = ET.Element(run_tag)
+    if rpr is not None:
+        r_el.append(copy.deepcopy(rpr))
+    write_text(r_el, len(r_el), new_text)
+    for elem in drop:
+        parents[elem].remove(elem)
+    p_el.insert(len(p_el) if at is None else at, r_el)
+    # Remove what held only text: runs, then links and simple fields.
+    holders = (f"{{{W_NS}}}hyperlink", f"{{{W_NS}}}fldSimple", f"{{{W_NS}}}ins", f"{{{W_NS}}}smartTag")
+    for elem in {parents[e] for e in drop}:
+        while elem is not p_el:
+            rest = [c for c in elem if c.tag != f"{{{W_NS}}}rPr"]
+            if rest or elem.tag not in (run_tag, *holders):
+                break
+            up = parents[elem]
+            if elem in list(up):
+                up.remove(elem)
+            elem = up
 
 def set_p_style(p_el, style_val):
     ppr = p_el.find(f"{{{W_NS}}}pPr")
@@ -191,224 +271,114 @@ def set_p_style(p_el, style_val):
         ppr.insert(0, pstyle)
     pstyle.set(f"{{{W_NS}}}val", style_val)
 
-payload = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
-path = os.path.abspath(payload["path"])
-edits = payload["edits"]
-reopen = payload.get("reopen")
-
-if not os.path.isfile(path):
-    sys.stderr.write(f"document not found: {path}\n")
-    sys.exit(1)
-
-if not zipfile.is_zipfile(path):
-    sys.stderr.write(f"invalid docx (not a zip archive): {path}\n")
-    sys.exit(1)
-
-dirname = os.path.dirname(path) or "."
-basename = os.path.basename(path)
-lock_path = os.path.join(dirname, f".~lock.{basename}#")
-before_mtime_ns = os.stat(path).st_mtime_ns
-
-had_lock = os.path.lexists(lock_path)
-try:
-    pg = subprocess.run(["pgrep", "-f", "soffice.bin"], capture_output=True, text=True)
-    lo_pids = [int(p) for p in pg.stdout.split() if p.isdigit()]
-except OSError:
-    lo_pids = []
-if had_lock or lo_pids:
-    for pid in lo_pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        alive = []
-        for pid in lo_pids:
-            try:
-                os.kill(pid, 0)
-                alive.append(pid)
-            except OSError:
-                pass
-        if not alive:
-            break
-        time.sleep(0.1)
-    if os.path.lexists(lock_path):
-        try:
-            os.remove(lock_path)
-        except OSError:
-            pass
-
-fd, tmp_path = tempfile.mkstemp(prefix=".axp_docx_", suffix=".docx", dir=dirname)
-os.close(fd)
 replacements_made = 0
-try:
-    with zipfile.ZipFile(path, "r") as zin:
-        entries = zin.infolist()
-        names = {info.filename for info in entries}
-        if "word/document.xml" not in names:
-            sys.stderr.write("invalid docx: missing word/document.xml\n")
-            sys.exit(1)
+with zipfile.ZipFile(path, "r") as zin:
+    if "word/document.xml" not in zin.namelist():
+        fail("invalid docx: missing word/document.xml")
 
-        doc_bytes = zin.read("word/document.xml")
-        doc_root = ET.fromstring(doc_bytes)
-        body = doc_root.find(f"{{{W_NS}}}body")
-        if body is None:
-            sys.stderr.write("invalid docx: missing w:body\n")
-            sys.exit(1)
+    doc_bytes = zin.read("word/document.xml")
+    doc_root = ET.fromstring(doc_bytes)
+    body = doc_root.find(f"{{{W_NS}}}body")
+    if body is None:
+        sys.stderr.write("invalid docx: missing w:body\n")
+        sys.exit(1)
 
-        for edit in edits:
-            op = edit["op"]
-            if op == "replace_text":
-                find_str = edit["find"]
-                repl_str = edit["replace"]
-                remaining = edit.get("count")
-                if not find_str:
-                    sys.stderr.write("replace_text find must not be empty\n")
-                    sys.exit(1)
-                if remaining is not None and int(remaining) <= 0:
-                    sys.stderr.write("replace_text count must be >= 1\n")
-                    sys.exit(1)
-                for p_el in body.iter(f"{{{W_NS}}}p"):
-                    if remaining is not None and remaining <= 0:
-                        break
-                    full_text = extract_p_text(p_el)
-                    if find_str in full_text:
-                        if remaining is None:
-                            occ = full_text.count(find_str)
-                            new_text = full_text.replace(find_str, repl_str)
-                            replacements_made += occ
-                        else:
-                            occ = min(remaining, full_text.count(find_str))
-                            new_text = full_text.replace(find_str, repl_str, occ)
-                            replacements_made += occ
-                            remaining -= occ
-                        set_p_text(p_el, new_text)
-            elif op == "set_paragraph":
-                idx = int(edit["paragraph_index"])
-                paras = [c for c in body if c.tag == f"{{{W_NS}}}p"]
-                if idx < 0 or idx >= len(paras):
-                    sys.stderr.write(f"paragraph_index {idx} out of range (0..{len(paras)})\n")
-                    sys.exit(1)
-                set_p_text(paras[idx], edit["text"])
-                if edit.get("style") is not None:
-                    set_p_style(paras[idx], edit["style"])
-            elif op == "insert_paragraph":
-                idx = int(edit["paragraph_index"])
-                paras = [c for c in body if c.tag == f"{{{W_NS}}}p"]
-                if idx < 0 or idx > len(paras):
-                    sys.stderr.write(f"insert paragraph_index {idx} out of range (0..={len(paras)})\n")
-                    sys.exit(1)
-                new_p = ET.Element(f"{{{W_NS}}}p")
-                if edit.get("style") is not None:
-                    set_p_style(new_p, edit["style"])
-                set_p_text(new_p, edit["text"])
-                body_children = list(body)
-                if idx < len(paras):
-                    target_pos = body_children.index(paras[idx])
-                    body.insert(target_pos, new_p)
-                else:
-                    sect_pos = None
-                    for i, ch in enumerate(body_children):
-                        if ch.tag == f"{{{W_NS}}}sectPr":
-                            sect_pos = i
-                            break
-                    if sect_pos is not None:
-                        body.insert(sect_pos, new_p)
-                    else:
-                        body.append(new_p)
-            elif op == "delete_paragraph":
-                idx = int(edit["paragraph_index"])
-                paras = [c for c in body if c.tag == f"{{{W_NS}}}p"]
-                if idx < 0 or idx >= len(paras):
-                    sys.stderr.write(f"delete paragraph_index {idx} out of range (0..{len(paras)})\n")
-                    sys.exit(1)
-                body.remove(paras[idx])
-            elif op == "set_table_cell":
-                t_idx = int(edit["table_index"])
-                r_idx = int(edit["row"])
-                c_idx = int(edit["col"])
-                tables = [c for c in body if c.tag == f"{{{W_NS}}}tbl"]
-                if t_idx < 0 or t_idx >= len(tables):
-                    sys.stderr.write(f"table_index {t_idx} out of range (0..{len(tables)})\n")
-                    sys.exit(1)
-                rows = tables[t_idx].findall(f"{{{W_NS}}}tr")
-                if r_idx < 0 or r_idx >= len(rows):
-                    sys.stderr.write(f"table row {r_idx} out of range (0..{len(rows)})\n")
-                    sys.exit(1)
-                cells = rows[r_idx].findall(f"{{{W_NS}}}tc")
-                if c_idx < 0 or c_idx >= len(cells):
-                    sys.stderr.write(f"table col {c_idx} out of range (0..{len(cells)})\n")
-                    sys.exit(1)
-                tc = cells[c_idx]
-                cell_paras = tc.findall(f"{{{W_NS}}}p")
-                if not cell_paras:
-                    first_p = ET.SubElement(tc, f"{{{W_NS}}}p")
-                else:
-                    first_p = cell_paras[0]
-                    for extra_p in cell_paras[1:]:
-                        tc.remove(extra_p)
-                set_p_text(first_p, edit["text"])
-            else:
-                sys.stderr.write(f"unknown doc edit op: {op!r}\n")
+    for edit in edits:
+        op = edit["op"]
+        for key in ("find", "replace", "text"):
+            if isinstance(edit.get(key), str):
+                edit[key] = edit[key].replace("\r\n", "\n").replace("\r", "\n")
+        if op == "replace_text":
+            find_str = edit["find"]
+            repl_str = edit["replace"]
+            remaining = edit.get("count")
+            if not find_str:
+                sys.stderr.write("replace_text find must not be empty\n")
                 sys.exit(1)
-
-        register_namespaces_from_bytes(doc_bytes)
-        new_doc_bytes = ET.tostring(doc_root, encoding="utf-8", xml_declaration=True)
-
-        with zipfile.ZipFile(tmp_path, "w") as zout:
-            for info in entries:
-                if info.filename == "word/document.xml":
-                    data = new_doc_bytes
+            if remaining is not None and int(remaining) <= 0:
+                sys.stderr.write("replace_text count must be >= 1\n")
+                sys.exit(1)
+            for p_el in body.iter(f"{{{W_NS}}}p"):
+                if remaining is not None and remaining <= 0:
+                    break
+                done = replace_in_p(p_el, find_str, repl_str, remaining)
+                replacements_made += done
+                if remaining is not None:
+                    remaining -= done
+        elif op == "set_paragraph":
+            idx = int(edit["paragraph_index"])
+            paras = [c for c in body if c.tag == f"{{{W_NS}}}p"]
+            if idx < 0 or idx >= len(paras):
+                sys.stderr.write(f"paragraph_index {idx} out of range (0..{len(paras)})\n")
+                sys.exit(1)
+            set_p_text(paras[idx], edit["text"])
+            if edit.get("style") is not None:
+                set_p_style(paras[idx], edit["style"])
+        elif op == "insert_paragraph":
+            idx = int(edit["paragraph_index"])
+            paras = [c for c in body if c.tag == f"{{{W_NS}}}p"]
+            if idx < 0 or idx > len(paras):
+                sys.stderr.write(f"insert paragraph_index {idx} out of range (0..={len(paras)})\n")
+                sys.exit(1)
+            new_p = ET.Element(f"{{{W_NS}}}p")
+            if edit.get("style") is not None:
+                set_p_style(new_p, edit["style"])
+            set_p_text(new_p, edit["text"])
+            body_children = list(body)
+            if idx < len(paras):
+                target_pos = body_children.index(paras[idx])
+                body.insert(target_pos, new_p)
+            else:
+                sect_pos = None
+                for i, ch in enumerate(body_children):
+                    if ch.tag == f"{{{W_NS}}}sectPr":
+                        sect_pos = i
+                        break
+                if sect_pos is not None:
+                    body.insert(sect_pos, new_p)
                 else:
-                    data = zin.read(info.filename)
-                zout.writestr(info, data, compress_type=info.compress_type)
+                    body.append(new_p)
+        elif op == "delete_paragraph":
+            idx = int(edit["paragraph_index"])
+            paras = [c for c in body if c.tag == f"{{{W_NS}}}p"]
+            if idx < 0 or idx >= len(paras):
+                sys.stderr.write(f"delete paragraph_index {idx} out of range (0..{len(paras)})\n")
+                sys.exit(1)
+            body.remove(paras[idx])
+        elif op == "set_table_cell":
+            t_idx = int(edit["table_index"])
+            r_idx = int(edit["row"])
+            c_idx = int(edit["col"])
+            tables = [c for c in body if c.tag == f"{{{W_NS}}}tbl"]
+            if t_idx < 0 or t_idx >= len(tables):
+                sys.stderr.write(f"table_index {t_idx} out of range (0..{len(tables)})\n")
+                sys.exit(1)
+            rows = tables[t_idx].findall(f"{{{W_NS}}}tr")
+            if r_idx < 0 or r_idx >= len(rows):
+                sys.stderr.write(f"table row {r_idx} out of range (0..{len(rows)})\n")
+                sys.exit(1)
+            cells = rows[r_idx].findall(f"{{{W_NS}}}tc")
+            if c_idx < 0 or c_idx >= len(cells):
+                sys.stderr.write(f"table col {c_idx} out of range (0..{len(cells)})\n")
+                sys.exit(1)
+            tc = cells[c_idx]
+            cell_paras = tc.findall(f"{{{W_NS}}}p")
+            if not cell_paras:
+                first_p = ET.SubElement(tc, f"{{{W_NS}}}p")
+            else:
+                first_p = cell_paras[0]
+                for extra_p in cell_paras[1:]:
+                    tc.remove(extra_p)
+            set_p_text(first_p, edit["text"])
+            if tc[-1].tag != f"{{{W_NS}}}p":
+                ET.SubElement(tc, f"{{{W_NS}}}p")
+        else:
+            sys.stderr.write(f"unknown doc edit op: {op!r}\n")
+            sys.exit(1)
 
-        with zipfile.ZipFile(tmp_path, "r") as zcheck:
-            bad = zcheck.testzip()
-            if bad is not None:
-                raise RuntimeError(f"corrupt zip entry after write: {bad}")
+    saved = save(zin, {"word/document.xml": to_xml(doc_root, doc_bytes)})
 
-    os.replace(tmp_path, path)
-finally:
-    if os.path.lexists(tmp_path):
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-
-should_reopen = reopen if reopen is not None else (had_lock or bool(lo_pids))
-reopened = False
-if should_reopen and shutil.which("libreoffice"):
-    proc = subprocess.Popen(
-        ["libreoffice", "--norestore", path],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        if os.path.lexists(lock_path) or proc.poll() is not None:
-            break
-        time.sleep(0.1)
-    reopened = True
-
-after_stat = os.stat(path)
-print(json.dumps({
-    "ok": True,
-    "result": {
-        "path": path,
-        "edits_applied": len(edits),
-        "replacements": replacements_made,
-    },
-    "verification": {
-        "verified": after_stat.st_mtime_ns >= before_mtime_ns,
-        "before_mtime_ns": before_mtime_ns,
-        "after_mtime_ns": after_stat.st_mtime_ns,
-        "after_size_bytes": after_stat.st_size,
-        "reopened": reopened,
-    },
-}, separators=(",", ":")))
+finish(saved, {"replacements": replacements_made})
 "#;
 
 /// Single document edit operation for [`edit_doc`].
@@ -445,6 +415,19 @@ pub enum DocEdit {
 }
 
 fn validate_doc_edit(edit: &DocEdit) -> CuResult<()> {
+    match edit {
+        DocEdit::ReplaceText { find, replace, .. } => {
+            validate_text("find", find)?;
+            validate_text("replace", replace)?;
+        }
+        DocEdit::SetParagraph { text, style, .. }
+        | DocEdit::InsertParagraph { text, style, .. } => {
+            validate_text("text", text)?;
+            validate_text("style", style.as_deref().unwrap_or_default())?;
+        }
+        DocEdit::SetTableCell { text, .. } => validate_text("text", text)?,
+        DocEdit::DeleteParagraph { .. } => {}
+    }
     match edit {
         DocEdit::ReplaceText { find, count, .. } => {
             if find.is_empty() {
@@ -548,7 +531,13 @@ pub async fn edit_doc<B: ShellExecutor + ?Sized>(
         "edits": edits,
         "reopen": reopen,
     });
-    run_python_json(backend, EDIT_DOC_SCRIPT, &payload, "office edit doc").await
+    run_python_json(
+        backend,
+        &edit_script(EDIT_DOC_SCRIPT),
+        &payload,
+        "office edit doc",
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -563,7 +552,7 @@ mod tests {
         DocEdit, EDIT_DOC_SCRIPT, INSPECT_DOC_SCRIPT, build_inspect_doc_payload, edit_doc,
         inspect_doc, parse_doc_edits,
     };
-    use crate::xlsx::build_python_command;
+    use crate::xlsx::{build_python_command, edit_script};
 
     struct LocalPythonShell;
 
@@ -686,7 +675,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as zf:
     fn python_scripts_compile_cleanly() {
         for (name, script) in [
             ("INSPECT_DOC_SCRIPT", INSPECT_DOC_SCRIPT),
-            ("EDIT_DOC_SCRIPT", EDIT_DOC_SCRIPT),
+            ("EDIT_DOC_SCRIPT", &edit_script(EDIT_DOC_SCRIPT)),
         ] {
             let cmd = build_python_command(
                 "import sys; compile(sys.stdin.read(), '<test>', 'exec')",
@@ -866,7 +855,7 @@ assert t1.text == "Filled empty " and t1.get(X) == "preserve"
             String::from_utf8_lossy(&verify_xml.stderr)
         );
 
-        // Failing edit must clean up any .axp_docx_* temp file
+        // Failing edit must clean up any .axp_office_* temp file
         let bad_edits = vec![DocEdit::SetParagraph {
             paragraph_index: 99,
             text: "Nope".to_string(),
@@ -880,7 +869,7 @@ assert t1.text == "Filled empty " and t1.get(X) == "preserve"
         let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
             .expect("read dir")
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".axp_docx_"))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".axp_office_"))
             .collect();
         assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
 

@@ -166,7 +166,7 @@ impl CuPlugin for OfficePlugin {
             },
             PluginCapabilitySpec {
                 name: "office_edit_slides".to_string(),
-                description: "Edit .pptx slide text, font color, font name, size, and bold via atomic zip rewrite".to_string(),
+                description: "Edit .pptx slide text, font color, font name, size, and bold; `text` needs a `shape_index`".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
