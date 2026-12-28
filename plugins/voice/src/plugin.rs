@@ -240,6 +240,65 @@ fn resolve_model_dir(input: &Value, env_var: &str) -> CuResult<String> {
         })
 }
 
+/// Largest audio file that is read, and longest text that is spoken, in one call.
+const MAX_AUDIO_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SPEAK_CHARS: usize = 50_000;
+
+/// Refuses an audio file that is too large to hold in memory.
+fn check_audio_size(path: &Path) -> CuResult<()> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| CuError::Backend(format!("audio read failed: {e}")))?
+        .len();
+    if len > MAX_AUDIO_FILE_BYTES {
+        return Err(CuError::InvalidInput(format!(
+            "audio file has {len} bytes; at most {MAX_AUDIO_FILE_BYTES} are supported"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses to replace anything that is not a WAV file, and links.
+fn check_wav_target(path: &Path) -> CuResult<()> {
+    use std::io::Read as _;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    let mut head = [0u8; 4];
+    let is_wav = meta.is_file()
+        && (meta.len() == 0
+            || std::fs::File::open(path)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .is_ok_and(|()| &head == b"RIFF"));
+    if is_wav {
+        Ok(())
+    } else {
+        Err(CuError::InvalidInput(format!(
+            "'output_path' {} exists and is not a WAV file",
+            path.display()
+        )))
+    }
+}
+
+/// Writes a WAV file in one step, so a failure never leaves half a file.
+fn write_wav(path: &Path, bytes: &[u8]) -> CuResult<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    check_wav_target(path)?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".axp_voice_{}_{seq}.tmp", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        CuError::Backend(format!("wav write failed: {e}"))
+    })
+}
+
 fn parse_target_rate(input: &Value) -> CuResult<u32> {
     match input.get("target_rate") {
         None | Some(Value::Null) => Ok(16_000),
@@ -260,6 +319,7 @@ fn inspect_audio(input: &Value) -> CuResult<Value> {
     let path = Path::new(path_str);
     let target_rate = parse_target_rate(input)?;
 
+    check_audio_size(path)?;
     let samples = voxr::decode::decode_audio_file_mono_at(path, target_rate)
         .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
 
@@ -282,11 +342,12 @@ fn inspect_audio(input: &Value) -> CuResult<Value> {
 fn resample_audio(input: &Value) -> CuResult<Value> {
     let input_path = require_non_empty_str(input, "input_path")?;
     let output_path = require_non_empty_str(input, "output_path")?;
-    let target_rate = input
-        .get("target_rate")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| CuError::InvalidInput("missing or invalid 'target_rate'".to_string()))?;
+    if input.get("target_rate").is_none_or(Value::is_null) {
+        return Err(CuError::InvalidInput("missing 'target_rate'".to_string()));
+    }
+    let target_rate = parse_target_rate(input)?;
+    check_wav_target(Path::new(output_path))?;
+    check_audio_size(Path::new(input_path))?;
 
     let wav_bytes = std::fs::read(Path::new(input_path))
         .map_err(|e| CuError::Backend(format!("wav read failed: {e}")))?;
@@ -297,8 +358,7 @@ fn resample_audio(input: &Value) -> CuResult<Value> {
         .map_err(|e| CuError::Backend(format!("resample failed: {e}")))?;
     let out_bytes = voxr::wav::encode_wav_pcm16(&resampled, target_rate)
         .map_err(|e| CuError::Backend(format!("wav encode failed: {e}")))?;
-    std::fs::write(Path::new(output_path), out_bytes)
-        .map_err(|e| CuError::Backend(format!("wav write failed: {e}")))?;
+    write_wav(Path::new(output_path), &out_bytes)?;
 
     Ok(json!({
         "input_path": input_path,
@@ -380,6 +440,7 @@ fn transcribe_audio(input: &Value) -> CuResult<Value> {
 
     #[cfg(feature = "whisper")]
     {
+        check_audio_size(Path::new(_path))?;
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
         let allowed_refs: Vec<&str> = _allowed_languages.iter().map(String::as_str).collect();
@@ -495,7 +556,13 @@ fn encode_wav_bytes(samples: &[f32], sample_rate: u32, format: &str) -> CuResult
 
 fn speak_text(input: &Value) -> CuResult<Value> {
     let _text = require_non_empty_str(input, "text")?;
+    if _text.chars().count() > MAX_SPEAK_CHARS {
+        return Err(CuError::InvalidInput(format!(
+            "'text' is too long; at most {MAX_SPEAK_CHARS} characters are supported"
+        )));
+    }
     let _output_path = require_non_empty_str(input, "output_path")?;
+    check_wav_target(Path::new(_output_path))?;
     let _model_dir = resolve_model_dir(input, "AXP_CU_VOICE_TTS_DIR")?;
     let _speed = parse_tts_speed(input)?;
     let _format = parse_wav_format(input)?;
@@ -519,8 +586,7 @@ fn speak_text(input: &Value) -> CuResult<Value> {
         };
         let out = crate::tts::synthesize_pcm_f32(Path::new(&_model_dir), _text, &opts)?;
         let out_bytes = encode_wav_bytes(&out.samples, out.sample_rate, _format)?;
-        std::fs::write(Path::new(_output_path), out_bytes)
-            .map_err(|e| CuError::Backend(format!("wav write failed: {e}")))?;
+        write_wav(Path::new(_output_path), &out_bytes)?;
         let duration_ms = if out.sample_rate > 0 {
             (out.samples.len() as u64 * 1000) / u64::from(out.sample_rate)
         } else {
@@ -617,6 +683,7 @@ fn predict_smart_turn(input: &Value) -> CuResult<Value> {
 
     #[cfg(feature = "smart-turn")]
     {
+        check_audio_size(Path::new(_path))?;
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
         let prep = crate::preprocess::preprocess_turn_audio(&samples, 16_000, _mode)?;
@@ -670,6 +737,7 @@ fn detect_vad(input: &Value) -> CuResult<Value> {
             .map_err(|e| CuError::Backend(format!("vad load failed: {e}")))?;
             Ok(CachedVad { client, vad })
         })?;
+        check_audio_size(Path::new(_path))?;
         let samples = voxr::decode::decode_audio_file_mono_at(Path::new(_path), 16_000)
             .map_err(|e| CuError::Backend(format!("audio decode failed: {e}")))?;
         let segments = voxr::vad::speech_timestamps(
@@ -903,6 +971,23 @@ mod tests {
             parse_wav_format(&json!({ "format": "f32" })).unwrap(),
             "f32"
         );
+    }
+
+    #[test]
+    fn audio_never_replaces_another_kind_of_file() {
+        let dir = std::env::temp_dir().join(format!("axp_voice_target_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "my notes").expect("write notes");
+        assert!(super::write_wav(&notes, b"RIFFnew").is_err());
+        assert_eq!(std::fs::read(&notes).expect("read notes"), b"my notes");
+
+        let wav = dir.join("out.wav");
+        super::write_wav(&wav, b"RIFFone").expect("new file");
+        super::write_wav(&wav, b"RIFFtwo").expect("replace a WAV file");
+        assert_eq!(std::fs::read(&wav).expect("read wav"), b"RIFFtwo");
+        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
