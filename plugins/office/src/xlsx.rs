@@ -203,7 +203,7 @@ def parse_cell_ref(ref):
 
 req_sheet = payload.get("sheet")
 
-with zipfile.ZipFile(path, "r") as zin:
+with zipfile.ZipFile(original, "r") as zin:
     names = set(zin.namelist())
     if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
         sys.stderr.write("invalid xlsx: missing workbook.xml or rels\n")

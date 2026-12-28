@@ -73,6 +73,9 @@ if not zipfile.is_zipfile(path):
     fail(f"invalid Office file (not a zip archive): {path}")
 lock_path = os.path.join(os.path.dirname(path), f".~lock.{os.path.basename(path)}#")
 before = os.stat(path)
+# Read at once: Windows cannot replace a file that is still open.
+with open(path, "rb") as f:
+    original = io.BytesIO(f.read())
 
 def save(zin, changed, removed=()):
     """Writes the new archive, then puts it in place of the file in one step."""
