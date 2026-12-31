@@ -6,6 +6,9 @@ Entries follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ## [Unreleased]
 
+### Fixed
+- Long scripts and long texts no longer fail on Windows because they do not fit on a command line.
+
 ## [0.21.0] - 2026-12-28
 
 ### Changed
